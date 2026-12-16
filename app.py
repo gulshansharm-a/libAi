@@ -414,6 +414,48 @@ async def ws_benchmark():
     return {"scope": "worker_loopback_ws", "connect_ms": connect_ms, "heartbeat": "pong", "samples": samples}
 
 
+@app.post("/v1/diagnostics/ws-load")
+async def ws_load_benchmark():
+    """Fixed 10-user worker-side WebSocket load test; one bounded run at a time."""
+    _require_ready()
+    if _ws_benchmark_lock.locked():
+        raise HTTPException(status_code=429, detail="Benchmark already running")
+    import websockets
+    from contextlib import AsyncExitStack
+    url = f"ws://127.0.0.1:{int(os.getenv('PORT', '8000'))}/ws/chat"
+    payload = json.dumps({"messages": [{"role": "user", "content": "Explain photosynthesis in one sentence."}], "max_tokens": 32, "temperature": 0})
+    async with _ws_benchmark_lock:
+        try:
+            async with asyncio.timeout(90):
+                async with AsyncExitStack() as stack:
+                    sockets = [await stack.enter_async_context(websockets.connect(url, open_timeout=5, close_timeout=2)) for _ in range(10)]
+                    started = time.perf_counter()
+                    async def sample(user_id, socket):
+                        sent = time.perf_counter()
+                        await socket.send(payload)
+                        first = None
+                        chunks = 0
+                        while True:
+                            event = json.loads(await socket.recv())
+                            if event.get("type") == "error":
+                                return {"user": user_id, "error": event.get("detail", "Generation failed")}
+                            if event.get("type") == "delta" and event.get("content"):
+                                if first is None:
+                                    first = round((time.perf_counter() - sent) * 1000, 2)
+                                chunks += 1
+                            elif event.get("type") == "done":
+                                return {"user": user_id, "first_delta_ms": first, "total_ms": round((time.perf_counter() - sent) * 1000, 2), "chunks": chunks, "dispatch_offset_ms": round((sent - started) * 1000, 2)}
+                    async with asyncio.TaskGroup() as group:
+                        tasks = [group.create_task(sample(i + 1, socket)) for i, socket in enumerate(sockets)]
+                    samples = [task.result() for task in tasks]
+                    return {"scope": "worker_loopback_ws", "concurrent_users": 10, "max_tokens_per_user": 32, "duration_ms": round((time.perf_counter() - started) * 1000, 2), "samples": samples}
+        except TimeoutError:
+            raise HTTPException(status_code=504, detail="WebSocket load benchmark timed out")
+        except Exception:
+            logger.exception("WebSocket load benchmark failed")
+            raise HTTPException(status_code=502, detail="WebSocket load benchmark failed")
+
+
 if __name__ == "__main__":
     import uvicorn
     uvicorn.run(
