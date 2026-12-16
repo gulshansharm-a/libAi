@@ -18,7 +18,12 @@ from transformers import (
     AutoTokenizer,
     AutoProcessor,
     BitsAndBytesConfig,
-    TextIteratorStreamer,
+    TextStreamer,
+    LogitsProcessor,
+    LogitsProcessorList,
+    StoppingCriteria,
+    StoppingCriteriaList,
+    TopPLogitsWarper,
 )
 
 # -----------------------
@@ -36,6 +41,11 @@ MAX_BATCH_SIZE = int(os.getenv("MAX_BATCH_SIZE", "4"))
 MAX_CONCURRENCY = MAX_BATCH_SIZE
 BATCH_WAIT_MS = int(os.getenv("BATCH_WAIT_MS", "25"))
 WARMUP_TOKENS = int(os.getenv("WARMUP_TOKENS", "4"))
+MAX_STREAM_BATCH_SIZE = int(os.getenv("MAX_STREAM_BATCH_SIZE", "10"))
+STREAM_BATCH_WAIT_MS = int(os.getenv("STREAM_BATCH_WAIT_MS", "40"))
+MAX_STREAM_BATCH_TOKENS = int(os.getenv("MAX_STREAM_BATCH_TOKENS", "8192"))
+if not 1 <= MAX_STREAM_BATCH_SIZE <= 16 or not 0 <= STREAM_BATCH_WAIT_MS <= 1000 or MAX_STREAM_BATCH_TOKENS < MAX_CONTEXT_TOKENS:
+    raise ValueError("Invalid streaming batch configuration.")
 if not 1 <= MAX_BATCH_SIZE <= 16 or not 0 <= BATCH_WAIT_MS <= 1000 or not 0 <= WARMUP_TOKENS <= 16:
     raise ValueError("Invalid batch/warmup configuration.")
 REQUIRE_CUDA = os.getenv("REQUIRE_CUDA", "1").lower() in {"1", "true", "yes"}
@@ -402,73 +412,249 @@ async def generate(messages, tools=None, max_new_tokens=MAX_NEW_TOKENS, temperat
 # Streaming generation (live tokens)
 # -----------------------
 
-def _build_inputs(messages: List[Dict[str, Any]], tools: Optional[List[Dict[str, Any]]], max_new_tokens: int):
-    """Prepare tokenized inputs and gen kwargs for a single request."""
-    model, tokenizer, processor = load_model()
-    chat = _build_messages(messages, tools)
+# Streaming requests are collected in FIFO microbatches. The model performs
+# one batched generate() call and each decoded row has its own output queue.
+_stream_pending = deque()
+_stream_task = None
+_stream_active = 0
+_STREAM_END = object()
+
+
+class _StreamRequest:
+    def __init__(self, messages, tools, max_tokens, temperature, top_p):
+        self.messages = messages
+        self.tools = tools
+        self.max_tokens = min(max_tokens, MAX_NEW_TOKENS)
+        self.temperature = temperature
+        self.top_p = top_p
+        self.loop = asyncio.get_running_loop()
+        self.queue = asyncio.Queue()
+        self.cancelled = threading.Event()
+        self.finished = False
+
+    def emit(self, value):
+        if not self.cancelled.is_set():
+            self.loop.call_soon_threadsafe(self.queue.put_nowait, value)
+
+    def finish(self, error=None):
+        if not self.finished:
+            self.finished = True
+            self.emit(error if error is not None else _STREAM_END)
+
+
+class _RowTextStreamer(TextStreamer):
+    def __init__(self, tokenizer, request):
+        super().__init__(tokenizer, skip_prompt=False, skip_special_tokens=True)
+        self.request = request
+
+    def on_finalized_text(self, text, stream_end=False):
+        if text:
+            self.request.emit(text)
+        if stream_end:
+            self.request.finish()
+
+
+class _BatchTextStreamer:
+    def __init__(self, tokenizer, requests, eos_ids):
+        self.rows = [_RowTextStreamer(tokenizer, request) for request in requests]
+        self.requests = requests
+        self.eos_ids = eos_ids
+        self.prompt_pending = True
+        self.steps = 0
+
+    def put(self, value):
+        if self.prompt_pending:
+            self.prompt_pending = False
+            return
+        tokens = value.reshape(-1).tolist()
+        if len(tokens) != len(self.rows):
+            raise RuntimeError("Unexpected streaming batch shape")
+        self.steps += 1
+        for i, (row, request, token) in enumerate(zip(self.rows, self.requests, tokens)):
+            if request.finished:
+                continue
+            if request.cancelled.is_set() or token in self.eos_ids:
+                row.end()
+                continue
+            row.put(value.reshape(-1)[i:i + 1])
+            if self.steps >= request.max_tokens:
+                row.end()
+
+    def end(self):
+        for row, request in zip(self.rows, self.requests):
+            if not request.finished:
+                row.end()
+
+
+class _RowStop(StoppingCriteria):
+    def __init__(self, requests, prompt_width):
+        self.requests = requests
+        self.prompt_width = prompt_width
+
+    def __call__(self, input_ids, scores, **kwargs):
+        generated = input_ids.shape[-1] - self.prompt_width
+        return torch.tensor([r.cancelled.is_set() or generated >= r.max_tokens for r in self.requests],
+                            dtype=torch.bool, device=input_ids.device)
+
+
+class _RowSampling(LogitsProcessor):
+    """Different session temperatures/top-p values without splitting users by config."""
+    def __init__(self, requests):
+        self.settings = [(r.temperature, r.top_p) for r in requests]
+
+    def __call__(self, input_ids, scores):
+        for index, (temperature, top_p) in enumerate(self.settings):
+            row = scores[index:index + 1]
+            if temperature <= 0 or top_p <= 0:
+                best = row.argmax(dim=-1, keepdim=True)
+                row = torch.full_like(row, -float("inf")).scatter_(1, best, 0.0)
+            else:
+                row = row / temperature
+                if top_p < 1:
+                    row = TopPLogitsWarper(top_p)(input_ids[index:index + 1], row)
+            scores[index:index + 1] = row
+        return scores
+
+
+def _encode_stream_request(processor, tokenizer, request):
+    chat = _build_messages(request.messages, request.tools)
     if processor is not None:
         structured = [{"role": m["role"], "content": [{"type": "text", "text": m["content"]}]} for m in chat]
-        inputs = processor.apply_chat_template(
-            structured, tokenize=True, add_generation_prompt=True, return_dict=True, return_tensors="pt"
-        )
+        item = processor.apply_chat_template(structured, tokenize=True, add_generation_prompt=True,
+                                             return_dict=True, return_tensors="pt")
     else:
-        inputs = tokenizer.apply_chat_template(
-            chat, tokenize=True, add_generation_prompt=True, return_dict=True, return_tensors="pt"
-        )
-    max_new_tokens = min(max_new_tokens, MAX_NEW_TOKENS)
-    prompt_len = int(inputs["input_ids"].shape[-1])
-    if prompt_len + max_new_tokens > MAX_CONTEXT_TOKENS:
+        item = tokenizer.apply_chat_template(chat, tokenize=True, add_generation_prompt=True,
+                                            return_dict=True, return_tensors="pt")
+    length = int(item["input_ids"].shape[-1])
+    if length + request.max_tokens > MAX_CONTEXT_TOKENS:
         raise ValueError(f"Prompt plus output exceeds {MAX_CONTEXT_TOKENS} tokens.")
+    return item, length
+
+
+def _run_stream_group(model, tokenizer, group):
+    requests = [entry[0] for entry in group]
+    encoded = [entry[1] for entry in group]
+    lengths = [entry[2] for entry in group]
+    width = max(lengths)
+    keys = set(encoded[0])
+    if any(set(item) != keys for item in encoded):
+        raise ValueError("Incompatible batch input fields.")
+    padded = {}
+    for key in keys:
+        values = []
+        for item, length in zip(encoded, lengths):
+            value = item[key]
+            if not isinstance(value, torch.Tensor) or value.ndim != 2 or value.shape != (1, length):
+                if len(group) == 1 and isinstance(value, torch.Tensor):
+                    values.append(value)
+                    continue
+                raise ValueError(f"Cannot batch input field {key}.")
+            pad = tokenizer.pad_token_id if key == "input_ids" else 0
+            if pad is None:
+                pad = tokenizer.eos_token_id
+            values.append(torch.nn.functional.pad(value, (width - length, 0), value=pad))
+        padded[key] = torch.cat(values, dim=0)
     device = model.get_input_embeddings().weight.device
-    inputs = {k: v.to(device) if isinstance(v, torch.Tensor) else v for k, v in inputs.items()}
-    return model, tokenizer, inputs, prompt_len, max_new_tokens
+    inputs = {k: v.to(device) for k, v in padded.items()}
+    eos = model.generation_config.eos_token_id
+    eos_ids = {eos} if isinstance(eos, int) else set(eos or [])
+    streamer = _BatchTextStreamer(tokenizer, requests, eos_ids)
+    settings = {(r.temperature, r.top_p) for r in requests}
+    kwargs = dict(**inputs, max_new_tokens=max(r.max_tokens for r in requests),
+                  pad_token_id=tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id,
+                  use_cache=True, streamer=streamer, num_beams=1,
+                  stopping_criteria=StoppingCriteriaList([_RowStop(requests, width)]))
+    if len(settings) == 1:
+        temperature, top_p = next(iter(settings))
+        kwargs["do_sample"] = temperature > 0 and top_p > 0
+        if kwargs["do_sample"]:
+            kwargs.update(temperature=temperature, top_p=top_p)
+    else:
+        kwargs.update(do_sample=True, temperature=1.0, top_p=1.0,
+                      logits_processor=LogitsProcessorList([_RowSampling(requests)]))
+    started = time.perf_counter()
+    with torch.inference_mode():
+        model.generate(**kwargs)
+    streamer.end()
+    print(f"[streaming] batch={len(group)} duration_s={time.perf_counter()-started:.3f}", flush=True)
 
 
-async def generate_stream(
-    messages: List[Dict[str, Any]],
-    tools: Optional[List[Dict[str, Any]]] = None,
-    max_new_tokens: int = MAX_NEW_TOKENS,
-    temperature: float = 0.7,
-    top_p: float = 0.9,
-) -> AsyncGenerator[str, None]:
-    """Yield text chunks as they are generated. Holds the GPU lock for the duration."""
-    async with _gpu_lock:
-        model, tokenizer, inputs, prompt_len, max_new_tokens = _build_inputs(messages, tools, max_new_tokens)
-        streamer = TextIteratorStreamer(tokenizer, skip_prompt=True, skip_special_tokens=True)
-        gen_kwargs = dict(
-            **inputs,
-            max_new_tokens=max_new_tokens,
-            do_sample=temperature > 0,
-            pad_token_id=tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id,
-            use_cache=True,
-            streamer=streamer,
-        )
-        if temperature > 0:
-            gen_kwargs.update(temperature=temperature, top_p=top_p)
-
-        loop = asyncio.get_running_loop()
-        err: list = []
-
-        def _run():
+def _run_stream_batch(requests):
+    model, tokenizer, processor = load_model()
+    group = []
+    width = max_output = 0
+    def flush():
+        if group:
             try:
-                with torch.inference_mode():
-                    model.generate(**gen_kwargs)
-            except Exception as e:
-                err.append(e)
-                streamer.on_finalized_text("", stream_end=True)
+                _run_stream_group(model, tokenizer, group)
+            except Exception as exc:
+                # Do not retry a partially emitted response; fail only unfinished rows.
+                for req, _, _ in group:
+                    req.finish(exc)
+            group.clear()
 
-        fut = loop.run_in_executor(None, _run)
-        sentinel = object()
-        it = iter(streamer)
+    for request in requests:
+        if request.cancelled.is_set():
+            request.finish()
+            continue
         try:
-            while True:
-                chunk = await loop.run_in_executor(None, next, it, sentinel)
-                if chunk is sentinel:
-                    break
-                if chunk:
-                    yield chunk
-        finally:
-            # ensure generator thread completes
-            await fut
-        if err:
-            raise err[0]
+            encoded, length = _encode_stream_request(processor, tokenizer, request)
+        except Exception as exc:
+            request.finish(exc)
+            continue
+        new_width = max(width, length)
+        new_output = max(max_output, request.max_tokens)
+        if group and (len(group) + 1) * (new_width + new_output) > MAX_STREAM_BATCH_TOKENS:
+            flush()
+            width = max_output = 0
+        group.append((request, encoded, length))
+        width = max(width, length)
+        max_output = max(max_output, request.max_tokens)
+    flush()
+
+
+async def _drain_stream_batches():
+    global _stream_task, _stream_active
+    try:
+        while _stream_pending:
+            await asyncio.sleep(STREAM_BATCH_WAIT_MS / 1000)
+            batch = []
+            while _stream_pending and len(batch) < MAX_STREAM_BATCH_SIZE:
+                item = _stream_pending.popleft()
+                if not item.cancelled.is_set():
+                    batch.append(item)
+            if not batch:
+                continue
+            _stream_active = len(batch)
+            try:
+                async with _gpu_lock:
+                    await asyncio.to_thread(_run_stream_batch, batch)
+            except Exception as exc:
+                for item in batch:
+                    item.finish(exc)
+            finally:
+                _stream_active = 0
+    finally:
+        _stream_task = None
+
+
+async def generate_stream(messages, tools=None, max_new_tokens=MAX_NEW_TOKENS,
+                          temperature=0.7, top_p=0.9) -> AsyncGenerator[str, None]:
+    """Queue for shared batched GPU generation; stream only this request's row."""
+    global _stream_task
+    if len(_stream_pending) + _stream_active >= _queue_limit:
+        raise ValueError("Streaming queue is full; retry later.")
+    request = _StreamRequest(messages, tools, max_new_tokens, temperature, top_p)
+    _stream_pending.append(request)
+    if _stream_task is None or _stream_task.done():
+        _stream_task = asyncio.create_task(_drain_stream_batches())
+    try:
+        while True:
+            value = await request.queue.get()
+            if value is _STREAM_END:
+                return
+            if isinstance(value, Exception):
+                raise value
+            yield value
+    finally:
+        request.cancelled.set()
