@@ -1,18 +1,55 @@
-﻿import os
+import os
+import asyncio
+import logging
+from contextlib import asynccontextmanager
 import uuid
 import time
 from typing import Any, Dict, List, Optional, Union, Literal
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 from model_engine import generate, load_model, MODEL_ID, QUANT_MODE, MAX_CONCURRENCY
 
+_readiness = "loading"
+logger = logging.getLogger(__name__)
+
+
+async def _initialize():
+    global _readiness
+    try:
+        await asyncio.to_thread(load_model)
+    except Exception:
+        _readiness = "failed"
+        logger.exception("Model initialization failed")
+    else:
+        _readiness = "ready"
+
+
+@asynccontextmanager
+async def lifespan(app):
+    global _readiness
+    _readiness = "loading"
+    task = asyncio.create_task(_initialize())
+    try:
+        yield
+    finally:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+def _require_ready():
+    if _readiness != "ready":
+        raise HTTPException(status_code=503, detail="Model is not ready")
+
+
 app = FastAPI(
     title="Gemma 4B Inference API",
     description="Multi-user API for Gemma E4B (4-bit quantized) with function/tool calling support.",
     version="1.0.0",
+    lifespan=lifespan,
 )
 
 app.add_middleware(
@@ -103,15 +140,13 @@ class GenerateRequest(BaseModel):
 # Routes
 # -----------------------
 
-@app.on_event("startup")
-async def _startup():
-    # Load model at startup so first request is not slow/confusing.
-    # Comment this out if you want lazy loading.
-    try:
-        load_model()
-    except Exception as e:
-        # Don't crash server on startup; /health will show error.
-        print(f"[startup] Model load failed (will retry on first request): {e}")
+@app.get("/ping")
+async def ping():
+    if _readiness == "loading":
+        return Response(status_code=204)
+    if _readiness == "failed":
+        return Response(status_code=503)
+    return {"status": "healthy"}
 
 
 @app.get("/health")
@@ -125,7 +160,8 @@ async def health():
     except Exception:
         pass
     return {
-        "status": "ok",
+        "status": "ok" if _readiness == "ready" else _readiness,
+        "ready": _readiness == "ready",
         "model": MODEL_ID,
         "quantization": QUANT_MODE,
         "max_concurrency": MAX_CONCURRENCY,
@@ -139,6 +175,7 @@ async def chat_completions(req: ChatCompletionRequest):
     if req.stream:
         raise HTTPException(status_code=400, detail="stream=true not implemented in this minimal server. Set stream=false.")
 
+    _require_ready()
     messages = [m.model_dump(exclude_none=True) for m in req.messages]
     tools = [t.model_dump(exclude_none=True) for t in req.tools] if req.tools else None
 
@@ -154,8 +191,11 @@ async def chat_completions(req: ChatCompletionRequest):
             temperature=req.temperature if req.temperature is not None else 0.7,
             top_p=req.top_p if req.top_p is not None else 0.9,
         )
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Generation failed: {e}")
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception:
+        logger.exception("Generation failed")
+        raise HTTPException(status_code=500, detail="Generation failed")
 
     tool_calls = result.get("tool_calls")
     if tool_calls:
@@ -176,6 +216,7 @@ async def chat_completions(req: ChatCompletionRequest):
 
 @app.post("/v1/completions")
 async def completions(req: GenerateRequest):
+    _require_ready()
     messages = [{"role": "user", "content": req.prompt}]
     try:
         result = await generate(
@@ -185,8 +226,11 @@ async def completions(req: GenerateRequest):
             temperature=req.temperature if req.temperature is not None else 0.7,
             top_p=req.top_p if req.top_p is not None else 0.9,
         )
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Generation failed: {e}")
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception:
+        logger.exception("Generation failed")
+        raise HTTPException(status_code=500, detail="Generation failed")
     return {
         "id": f"cmpl-{uuid.uuid4().hex}",
         "object": "text_completion",

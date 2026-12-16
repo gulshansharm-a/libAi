@@ -1,0 +1,15 @@
+.git
+.gitignore
+.env
+.env.*
+*.pem
+*.key
+__pycache__
+**/__pycache__
+*.py[cod]
+.venv
+venv
+models
+.cache
+.pytest_cache
+tests

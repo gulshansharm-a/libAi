@@ -1,4 +1,4 @@
-﻿import os
+import os
 import json
 import uuid
 import asyncio
@@ -6,22 +6,33 @@ import threading
 from typing import Any, Dict, List, Optional, Union, Literal
 
 import torch
+from dotenv import load_dotenv
 from transformers import (
+    AutoConfig,
     AutoModelForCausalLM,
+    AutoModelForImageTextToText,
+    Gemma3nForConditionalGeneration,
     AutoTokenizer,
     AutoProcessor,
     BitsAndBytesConfig,
-    TextIteratorStreamer,
 )
 
 # -----------------------
 # Config
 # -----------------------
+load_dotenv()
+
 MODEL_ID = os.getenv("MODEL_ID", "google/gemma-3n-E4B-it")
 MODEL_DIR = os.getenv("MODEL_DIR", os.path.join("models", MODEL_ID.replace("/", "--")))
 QUANT_MODE = os.getenv("QUANT_MODE", "4bit").lower()  # 4bit | 8bit | none
 MAX_NEW_TOKENS = int(os.getenv("MAX_NEW_TOKENS", "512"))
-MAX_CONCURRENCY = int(os.getenv("MAX_CONCURRENCY", "4"))  # max parallel generations
+MAX_CONCURRENCY = int(os.getenv("MAX_CONCURRENCY", "1"))
+MAX_CONTEXT_TOKENS = int(os.getenv("MAX_CONTEXT_TOKENS", "4096"))
+REQUIRE_CUDA = os.getenv("REQUIRE_CUDA", "1").lower() in {"1", "true", "yes"}
+if MAX_CONCURRENCY < 1 or MAX_CONTEXT_TOKENS < 1 or MAX_NEW_TOKENS < 1:
+    raise ValueError("Concurrency and token limits must be positive.")
+if QUANT_MODE not in {"4bit", "8bit", "none"}:
+    raise ValueError("Unsupported QUANT_MODE.")
 DEVICE_MAP = os.getenv("DEVICE_MAP", "auto")  # uses GPU when available
 
 # Semaphore to cap concurrent generations (multi-user support)
@@ -38,7 +49,7 @@ def _get_quant_config():
         return BitsAndBytesConfig(
             load_in_4bit=True,
             bnb_4bit_quant_type="nf4",
-            bnb_4bit_compute_dtype=torch.bfloat16 if torch.cuda.is_available() else torch.float16,
+            bnb_4bit_compute_dtype=torch.bfloat16 if torch.cuda.is_available() and torch.cuda.is_bf16_supported() else torch.float16,
             bnb_4bit_use_double_quant=True,
         )
     if QUANT_MODE == "8bit":
@@ -70,34 +81,40 @@ def load_model():
         print(f"[model] Quantization: {QUANT_MODE}")
         print(f"[model] CUDA available: {torch.cuda.is_available()}")
 
-        tokenizer = AutoTokenizer.from_pretrained(source, trust_remote_code=True)
-        # some models expose a processor; fall back to tokenizer-only
-        processor = None
-        try:
-            processor = AutoProcessor.from_pretrained(source, trust_remote_code=True)
-        except Exception:
-            processor = None
+        if REQUIRE_CUDA and not torch.cuda.is_available():
+            raise RuntimeError("CUDA is required; attach a compatible NVIDIA GPU.")
 
+        token = os.getenv("HF_TOKEN") or None
+        config = AutoConfig.from_pretrained(source, token=token)
+        processor = None
         model_kwargs: Dict[str, Any] = {
             "device_map": DEVICE_MAP,
-            "trust_remote_code": True,
+            "token": token,
+            "config": config,
+            "torch_dtype": (
+                torch.bfloat16 if torch.cuda.is_available() and torch.cuda.is_bf16_supported()
+                else torch.float16 if torch.cuda.is_available() else torch.float32
+            ),
         }
         if quant_config is not None:
             model_kwargs["quantization_config"] = quant_config
-        else:
-            # no quantization: prefer bf16/fp16 on GPU
-            if torch.cuda.is_available():
-                model_kwargs["torch_dtype"] = torch.bfloat16
-            else:
-                model_kwargs["torch_dtype"] = torch.float32
 
-        # Gemma 3n may be multimodal; AutoModelForCausalLM works for text-only use.
-        # If your checkpoint requires AutoModelForImageTextToText, swap here.
-        try:
-            model = AutoModelForCausalLM.from_pretrained(source, **model_kwargs)
-        except Exception:
-            from transformers import AutoModelForImageTextToText
+        # Multimodal Gemma checkpoints need the conditional generation class;
+        # the external API remains text-only.
+        if config.model_type == "gemma3n":
+            processor = AutoProcessor.from_pretrained(source, token=token)
+            tokenizer = processor.tokenizer
+            model = Gemma3nForConditionalGeneration.from_pretrained(source, **model_kwargs)
+        elif config.model_type == "gemma3":
+            processor = AutoProcessor.from_pretrained(source, token=token)
+            tokenizer = processor.tokenizer
             model = AutoModelForImageTextToText.from_pretrained(source, **model_kwargs)
+        else:
+            tokenizer = AutoTokenizer.from_pretrained(source, token=token)
+            model = AutoModelForCausalLM.from_pretrained(source, **model_kwargs)
+
+        if REQUIRE_CUDA and any(str(d) in {"cpu", "disk"} for d in getattr(model, "hf_device_map", {}).values()):
+            raise RuntimeError("Model offloaded to CPU/disk; use a larger GPU or a smaller model.")
 
         model.eval()
         _model, _tokenizer, _processor = model, tokenizer, processor
@@ -140,7 +157,9 @@ def _build_messages(messages: List[Dict[str, Any]], tools: Optional[List[Dict[st
     injected = False
     for m in messages:
         role = m.get("role", "user")
-        content = m.get("content", "")
+        content = m.get("content") or ""
+        if role == "assistant" and m.get("tool_calls"):
+            content = json.dumps({"tool_calls": m["tool_calls"]}, ensure_ascii=False)
         # flatten list content (OpenAI multimodal style) to text for this text-only server
         if isinstance(content, list):
             parts = []
@@ -230,23 +249,30 @@ def _generate_sync(
     temperature: float = 0.7,
     top_p: float = 0.9,
 ) -> Dict[str, Any]:
-    model, tokenizer, _ = load_model()
+    model, tokenizer, processor = load_model()
     chat = _build_messages(messages, tools)
 
-    # use chat template when available
-    if hasattr(tokenizer, "apply_chat_template"):
-        prompt = tokenizer.apply_chat_template(
-            chat, tokenize=False, add_generation_prompt=True
+    if processor is not None:
+        structured = [
+            {"role": m["role"], "content": [{"type": "text", "text": m["content"]}]}
+            for m in chat
+        ]
+        inputs = processor.apply_chat_template(
+            structured, tokenize=True, add_generation_prompt=True,
+            return_dict=True, return_tensors="pt",
         )
     else:
-        # fallback: simple concat
-        prompt = ""
-        for m in chat:
-            prompt += f"<{m['role']}>\n{m['content']}\n"
-        prompt += "<assistant>\n"
+        inputs = tokenizer.apply_chat_template(
+            chat, tokenize=True, add_generation_prompt=True,
+            return_dict=True, return_tensors="pt",
+        )
 
-    inputs = tokenizer(prompt, return_tensors="pt")
-    inputs = {k: v.to(model.device) for k, v in inputs.items()}
+    prompt_len = inputs["input_ids"].shape[-1]
+    max_new_tokens = min(max_new_tokens, MAX_NEW_TOKENS)
+    if prompt_len + max_new_tokens > MAX_CONTEXT_TOKENS:
+        raise ValueError(f"Prompt plus output exceeds {MAX_CONTEXT_TOKENS} tokens. Shorten the context or max_tokens.")
+    device = model.get_input_embeddings().weight.device
+    inputs = {k: v.to(device) for k, v in inputs.items()}
 
     do_sample = temperature is not None and temperature > 0
     gen_kwargs = dict(
@@ -254,7 +280,6 @@ def _generate_sync(
         max_new_tokens=max_new_tokens,
         do_sample=do_sample,
         pad_token_id=tokenizer.eos_token_id,
-        eos_token_id=tokenizer.eos_token_id,
     )
     if do_sample:
         gen_kwargs["temperature"] = temperature
