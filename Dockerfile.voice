@@ -1,0 +1,10 @@
+FROM pytorch/pytorch:2.6.0-cuda12.4-cudnn9-runtime
+ENV PYTHONUNBUFFERED=1 PORT=8000 PORT_HEALTH=8000 ASR_DEVICE=cpu TTS_DEVICE=cuda HF_HOME=/runpod-volume/huggingface
+WORKDIR /app
+RUN apt-get update && apt-get install -y --no-install-recommends git ffmpeg libsndfile1 build-essential && rm -rf /var/lib/apt/lists/*
+# Set CHATTERBOX_REF to a reviewed commit SHA containing multilingual V3 (not the older PyPI build).
+ARG CHATTERBOX_REF=master
+RUN pip install --no-cache-dir "git+https://github.com/resemble-ai/chatterbox.git@${CHATTERBOX_REF}" "onnxruntime==1.20.1" "onnx==1.20.1" "fastapi>=0.115,<1" "uvicorn[standard]>=0.34,<1" "websockets>=14,<16" && pip check
+COPY voice_app.py ./
+EXPOSE 8000
+CMD ["uvicorn","voice_app:app","--host","0.0.0.0","--port","8000","--workers","1","--ws-max-size","524288"]
