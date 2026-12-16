@@ -3,6 +3,9 @@ import json
 import uuid
 import asyncio
 import threading
+import time
+from pathlib import Path
+from collections import deque
 from typing import Any, Dict, List, Optional, Union, Literal
 
 import torch
@@ -28,6 +31,12 @@ QUANT_MODE = os.getenv("QUANT_MODE", "4bit").lower()  # 4bit | 8bit | none
 MAX_NEW_TOKENS = int(os.getenv("MAX_NEW_TOKENS", "512"))
 MAX_CONCURRENCY = int(os.getenv("MAX_CONCURRENCY", "1"))
 MAX_CONTEXT_TOKENS = int(os.getenv("MAX_CONTEXT_TOKENS", "4096"))
+MAX_BATCH_SIZE = int(os.getenv("MAX_BATCH_SIZE", "4"))
+MAX_CONCURRENCY = MAX_BATCH_SIZE
+BATCH_WAIT_MS = int(os.getenv("BATCH_WAIT_MS", "25"))
+WARMUP_TOKENS = int(os.getenv("WARMUP_TOKENS", "4"))
+if not 1 <= MAX_BATCH_SIZE <= 16 or not 0 <= BATCH_WAIT_MS <= 1000 or not 0 <= WARMUP_TOKENS <= 16:
+    raise ValueError("Invalid batch/warmup configuration.")
 REQUIRE_CUDA = os.getenv("REQUIRE_CUDA", "1").lower() in {"1", "true", "yes"}
 if MAX_CONCURRENCY < 1 or MAX_CONTEXT_TOKENS < 1 or MAX_NEW_TOKENS < 1:
     raise ValueError("Concurrency and token limits must be positive.")
@@ -35,8 +44,10 @@ if QUANT_MODE not in {"4bit", "8bit", "none"}:
     raise ValueError("Unsupported QUANT_MODE.")
 DEVICE_MAP = os.getenv("DEVICE_MAP", "auto")  # uses GPU when available
 
-# Semaphore to cap concurrent generations (multi-user support)
-_generation_semaphore = asyncio.Semaphore(MAX_CONCURRENCY)
+# Bound waiting requests; one GPU scheduler executes compatible batches.
+_pending = deque()
+_scheduler_task = None
+_queue_limit = int(os.getenv("MAX_PENDING_REQUESTS", "64"))
 
 _model = None
 _tokenizer = None
@@ -61,6 +72,23 @@ def _load_source():
     # Prefer local directory if it exists, else fall back to HF model id
     if os.path.isdir(MODEL_DIR) and os.listdir(MODEL_DIR):
         return MODEL_DIR
+    # RunPod Model Store snapshots are pre-staged, independent of container HF_HOME.
+    cache = Path(os.getenv("RUNPOD_MODEL_CACHE", "/runpod-volume/huggingface-cache/hub"))
+    snapshots = cache / ("models--" + MODEL_ID.replace("/", "--")) / "snapshots"
+    if snapshots.is_dir():
+        for p in sorted(snapshots.iterdir(), key=lambda x: x.stat().st_mtime, reverse=True):
+            if not (p / "config.json").is_file():
+                continue
+            index = p / "model.safetensors.index.json"
+            if index.is_file():
+                names = set(json.loads(index.read_text())["weight_map"].values())
+                if not all((p / n).is_file() for n in names):
+                    continue
+            elif not (p / "model.safetensors").is_file():
+                continue
+            print(f"[model] Using persistent RunPod snapshot: {p}", flush=True)
+            return str(p)
+    print("[model] Persistent snapshot not found; using configured Hugging Face cache.", flush=True)
     return MODEL_ID
 
 
@@ -120,8 +148,17 @@ def load_model():
             raise RuntimeError("Model offloaded to CPU/disk; use a larger GPU or a smaller model.")
 
         model.eval()
+        tokenizer.padding_side = "left"
         _model, _tokenizer, _processor = model, tokenizer, processor
-        print("[model] Loaded.")
+        print("[model] Loaded.", flush=True)
+        if WARMUP_TOKENS:
+            try:
+                start = time.perf_counter()
+                _generate_batch_sync([([{"role": "user", "content": "Say hello."}], None)], WARMUP_TOKENS, 0.0, 1.0)
+                print(f"[model] GPU warmup finished in {time.perf_counter() - start:.3f}s", flush=True)
+            except Exception:
+                _model = _tokenizer = _processor = None
+                raise
         return _model, _tokenizer, _processor
 
 
@@ -245,80 +282,114 @@ def _try_parse_tool_calls(text: str) -> Optional[List[Dict[str, Any]]]:
 # Generation
 # -----------------------
 
-def _generate_sync(
-    messages: List[Dict[str, Any]],
-    tools: Optional[List[Dict[str, Any]]] = None,
-    max_new_tokens: int = MAX_NEW_TOKENS,
-    temperature: float = 0.7,
-    top_p: float = 0.9,
-) -> Dict[str, Any]:
+def _generate_batch_sync(requests, max_new_tokens, temperature, top_p):
     model, tokenizer, processor = load_model()
-    chat = _build_messages(messages, tools)
-
-    if processor is not None:
-        structured = [
-            {"role": m["role"], "content": [{"type": "text", "text": m["content"]}]}
-            for m in chat
-        ]
-        inputs = processor.apply_chat_template(
-            structured, tokenize=True, add_generation_prompt=True,
-            return_dict=True, return_tensors="pt",
-        )
-    else:
-        inputs = tokenizer.apply_chat_template(
-            chat, tokenize=True, add_generation_prompt=True,
-            return_dict=True, return_tensors="pt",
-        )
-
-    prompt_len = inputs["input_ids"].shape[-1]
+    start = time.perf_counter()
+    chats = [_build_messages(messages, tools) for messages, tools in requests]
+    encoded = []
+    for chat in chats:
+        if processor is not None:
+            structured = [{"role": m["role"], "content": [{"type": "text", "text": m["content"]}]} for m in chat]
+            item = processor.apply_chat_template(structured, tokenize=True, add_generation_prompt=True,
+                                                 return_dict=True, return_tensors="pt")
+        else:
+            item = tokenizer.apply_chat_template(chat, tokenize=True, add_generation_prompt=True,
+                                                 return_dict=True, return_tensors="pt")
+        encoded.append(item)
     max_new_tokens = min(max_new_tokens, MAX_NEW_TOKENS)
-    if prompt_len + max_new_tokens > MAX_CONTEXT_TOKENS:
-        raise ValueError(f"Prompt plus output exceeds {MAX_CONTEXT_TOKENS} tokens. Shorten the context or max_tokens.")
+    lengths = [int(item["input_ids"].shape[-1]) for item in encoded]
+    if any(n + max_new_tokens > MAX_CONTEXT_TOKENS for n in lengths):
+        raise ValueError(f"Prompt plus output exceeds {MAX_CONTEXT_TOKENS} tokens.")
+    width = max(lengths)
+    keys = set(encoded[0])
+    if any(set(item) != keys for item in encoded):
+        raise ValueError("Incompatible batch input fields.")
+    padded = {}
+    for key in keys:
+        values = []
+        for item, length in zip(encoded, lengths):
+            value = item[key]
+            if not isinstance(value, torch.Tensor) or value.ndim != 2 or value.shape != (1, length):
+                if len(encoded) == 1 and isinstance(value, torch.Tensor):
+                    values.append(value)
+                    continue
+                raise ValueError(f"Cannot batch input field {key}.")
+            pad = tokenizer.pad_token_id if key == "input_ids" else 0
+            if pad is None:
+                pad = tokenizer.eos_token_id
+            values.append(torch.nn.functional.pad(value, (width - length, 0), value=pad))
+        padded[key] = torch.cat(values, dim=0)
     device = model.get_input_embeddings().weight.device
-    inputs = {k: v.to(device) for k, v in inputs.items()}
-
-    do_sample = temperature is not None and temperature > 0
-    gen_kwargs = dict(
-        **inputs,
-        max_new_tokens=max_new_tokens,
-        do_sample=do_sample,
-        pad_token_id=tokenizer.eos_token_id,
-    )
-    if do_sample:
-        gen_kwargs["temperature"] = temperature
-        gen_kwargs["top_p"] = top_p
-
+    inputs = {k: v.to(device) for k, v in padded.items()}
+    kwargs = dict(**inputs, max_new_tokens=max_new_tokens, do_sample=temperature > 0,
+                  pad_token_id=tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id, use_cache=True)
+    if temperature > 0:
+        kwargs.update(temperature=temperature, top_p=top_p)
     with torch.inference_mode():
-        output = model.generate(**gen_kwargs)
+        output = model.generate(**kwargs)
+    eos = model.generation_config.eos_token_id
+    eos_ids = {eos} if isinstance(eos, int) else set(eos or [])
+    results = []
+    for row, prompt_len in zip(output, lengths):
+        generated = row[width:].tolist()
+        for i, token_id in enumerate(generated):
+            if token_id in eos_ids:
+                generated = generated[:i + 1]
+                break
+        text = tokenizer.decode(generated, skip_special_tokens=True)
+        results.append({"text": text, "tool_calls": _try_parse_tool_calls(text),
+                        "usage": {"prompt_tokens": prompt_len, "completion_tokens": len(generated),
+                                  "total_tokens": prompt_len + len(generated)}})
+    print(f"[inference] batch={len(requests)} duration_s={time.perf_counter()-start:.3f} "
+          f"completion_tokens={sum(r['usage']['completion_tokens'] for r in results)}", flush=True)
+    return results
 
-    generated = output[0][inputs["input_ids"].shape[-1]:]
-    text = tokenizer.decode(generated, skip_special_tokens=True)
 
-    tool_calls = _try_parse_tool_calls(text)
-    prompt_tokens = inputs["input_ids"].shape[-1]
-    completion_tokens = generated.shape[-1]
+async def _drain_batches():
+    global _scheduler_task
+    try:
+        while _pending:
+            await asyncio.sleep(BATCH_WAIT_MS / 1000)
+            first = _pending.popleft()
+            batch = [first]
+            key = first[0]
+            for item in list(_pending):
+                if len(batch) >= MAX_BATCH_SIZE:
+                    break
+                if item[0] == key:
+                    _pending.remove(item)
+                    batch.append(item)
+            batch = [item for item in batch if not item[2].cancelled()]
+            if not batch:
+                continue
+            try:
+                results = await asyncio.to_thread(_generate_batch_sync, [item[1] for item in batch], *key)
+                for item, result in zip(batch, results):
+                    if not item[2].done():
+                        item[2].set_result(result)
+            except Exception:
+                for item in batch:
+                    if item[2].done():
+                        continue
+                    try:
+                        result = (await asyncio.to_thread(_generate_batch_sync, [item[1]], *key))[0]
+                        if not item[2].done():
+                            item[2].set_result(result)
+                    except Exception as exc:
+                        if not item[2].done():
+                            item[2].set_exception(exc)
+    finally:
+        _scheduler_task = None
 
-    return {
-        "text": text,
-        "tool_calls": tool_calls,
-        "usage": {
-            "prompt_tokens": int(prompt_tokens),
-            "completion_tokens": int(completion_tokens),
-            "total_tokens": int(prompt_tokens + completion_tokens),
-        },
-    }
 
-
-async def generate(
-    messages: List[Dict[str, Any]],
-    tools: Optional[List[Dict[str, Any]]] = None,
-    max_new_tokens: int = MAX_NEW_TOKENS,
-    temperature: float = 0.7,
-    top_p: float = 0.9,
-) -> Dict[str, Any]:
-    """Async wrapper with concurrency cap for multi-user support."""
-    async with _generation_semaphore:
-        loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(
-            None, _generate_sync, messages, tools, max_new_tokens, temperature, top_p
-        )
+async def generate(messages, tools=None, max_new_tokens=MAX_NEW_TOKENS, temperature=0.7, top_p=0.9):
+    global _scheduler_task
+    if len(_pending) >= _queue_limit:
+        raise ValueError("Inference queue is full; retry later.")
+    loop = asyncio.get_running_loop()
+    future = loop.create_future()
+    key = (min(max_new_tokens, MAX_NEW_TOKENS), temperature, top_p)
+    _pending.append((key, (messages, tools), future))
+    if _scheduler_task is None or _scheduler_task.done():
+        _scheduler_task = asyncio.create_task(_drain_batches())
+    return await future
