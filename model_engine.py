@@ -6,7 +6,7 @@ import threading
 import time
 from pathlib import Path
 from collections import deque
-from typing import Any, Dict, List, Optional, Union, Literal
+from typing import Any, Dict, List, Optional, Union, Literal, AsyncGenerator
 
 import torch
 from dotenv import load_dotenv
@@ -18,6 +18,7 @@ from transformers import (
     AutoTokenizer,
     AutoProcessor,
     BitsAndBytesConfig,
+    TextIteratorStreamer,
 )
 
 # -----------------------
@@ -48,6 +49,7 @@ DEVICE_MAP = os.getenv("DEVICE_MAP", "auto")  # uses GPU when available
 _pending = deque()
 _scheduler_task = None
 _queue_limit = int(os.getenv("MAX_PENDING_REQUESTS", "64"))
+_gpu_lock = asyncio.Lock()  # serializes GPU work (batch or stream) to avoid concurrent generate()
 
 _model = None
 _tokenizer = None
@@ -362,22 +364,23 @@ async def _drain_batches():
             batch = [item for item in batch if not item[2].cancelled()]
             if not batch:
                 continue
-            try:
-                results = await asyncio.to_thread(_generate_batch_sync, [item[1] for item in batch], *key)
-                for item, result in zip(batch, results):
-                    if not item[2].done():
-                        item[2].set_result(result)
-            except Exception:
-                for item in batch:
-                    if item[2].done():
-                        continue
-                    try:
-                        result = (await asyncio.to_thread(_generate_batch_sync, [item[1]], *key))[0]
+            async with _gpu_lock:
+                try:
+                    results = await asyncio.to_thread(_generate_batch_sync, [item[1] for item in batch], *key)
+                    for item, result in zip(batch, results):
                         if not item[2].done():
                             item[2].set_result(result)
-                    except Exception as exc:
-                        if not item[2].done():
-                            item[2].set_exception(exc)
+                except Exception:
+                    for item in batch:
+                        if item[2].done():
+                            continue
+                        try:
+                            result = (await asyncio.to_thread(_generate_batch_sync, [item[1]], *key))[0]
+                            if not item[2].done():
+                                item[2].set_result(result)
+                        except Exception as exc:
+                            if not item[2].done():
+                                item[2].set_exception(exc)
     finally:
         _scheduler_task = None
 
@@ -393,3 +396,78 @@ async def generate(messages, tools=None, max_new_tokens=MAX_NEW_TOKENS, temperat
     if _scheduler_task is None or _scheduler_task.done():
         _scheduler_task = asyncio.create_task(_drain_batches())
     return await future
+
+
+# -----------------------
+# Streaming generation (live tokens)
+# -----------------------
+
+def _build_inputs(messages: List[Dict[str, Any]], tools: Optional[List[Dict[str, Any]]], max_new_tokens: int):
+    """Prepare tokenized inputs and gen kwargs for a single request."""
+    model, tokenizer, processor = load_model()
+    chat = _build_messages(messages, tools)
+    if processor is not None:
+        structured = [{"role": m["role"], "content": [{"type": "text", "text": m["content"]}]} for m in chat]
+        inputs = processor.apply_chat_template(
+            structured, tokenize=True, add_generation_prompt=True, return_dict=True, return_tensors="pt"
+        )
+    else:
+        inputs = tokenizer.apply_chat_template(
+            chat, tokenize=True, add_generation_prompt=True, return_dict=True, return_tensors="pt"
+        )
+    max_new_tokens = min(max_new_tokens, MAX_NEW_TOKENS)
+    prompt_len = int(inputs["input_ids"].shape[-1])
+    if prompt_len + max_new_tokens > MAX_CONTEXT_TOKENS:
+        raise ValueError(f"Prompt plus output exceeds {MAX_CONTEXT_TOKENS} tokens.")
+    device = model.get_input_embeddings().weight.device
+    inputs = {k: v.to(device) if isinstance(v, torch.Tensor) else v for k, v in inputs.items()}
+    return model, tokenizer, inputs, prompt_len, max_new_tokens
+
+
+async def generate_stream(
+    messages: List[Dict[str, Any]],
+    tools: Optional[List[Dict[str, Any]]] = None,
+    max_new_tokens: int = MAX_NEW_TOKENS,
+    temperature: float = 0.7,
+    top_p: float = 0.9,
+) -> AsyncGenerator[str, None]:
+    """Yield text chunks as they are generated. Holds the GPU lock for the duration."""
+    async with _gpu_lock:
+        model, tokenizer, inputs, prompt_len, max_new_tokens = _build_inputs(messages, tools, max_new_tokens)
+        streamer = TextIteratorStreamer(tokenizer, skip_prompt=True, skip_special_tokens=True)
+        gen_kwargs = dict(
+            **inputs,
+            max_new_tokens=max_new_tokens,
+            do_sample=temperature > 0,
+            pad_token_id=tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id,
+            use_cache=True,
+            streamer=streamer,
+        )
+        if temperature > 0:
+            gen_kwargs.update(temperature=temperature, top_p=top_p)
+
+        loop = asyncio.get_running_loop()
+        err: list = []
+
+        def _run():
+            try:
+                with torch.inference_mode():
+                    model.generate(**gen_kwargs)
+            except Exception as e:
+                err.append(e)
+
+        fut = loop.run_in_executor(None, _run)
+        sentinel = object()
+        it = iter(streamer)
+        try:
+            while True:
+                chunk = await loop.run_in_executor(None, next, it, sentinel)
+                if chunk is sentinel:
+                    break
+                if chunk:
+                    yield chunk
+        finally:
+            # ensure generator thread completes
+            await fut
+        if err:
+            raise err[0]

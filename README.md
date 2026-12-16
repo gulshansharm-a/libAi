@@ -135,3 +135,29 @@ Then send the tool result back (OpenAI-style) to get the final answer:
 - Default `MAX_CONCURRENCY=1` is intentionally conservative. This is not continuous batching. Streaming remains unsupported; `stream=true` returns HTTP 400.
 - Environment variables supplied by the platform take priority over local .env. Keep tokens out of source control.
 - See [RUNPOD.md](RUNPOD.md) for deployment and verification.
+## WebSocket live chat (multi-user)
+
+Endpoint: `ws://<host>:8000/ws/chat` (or `wss://...` behind TLS/proxy)
+
+Client -> server (JSON per message):
+```json
+{
+  "messages": [{"role":"user","content":"Hello"}],
+  "tools": [],
+  "max_tokens": 256,
+  "temperature": 0.7,
+  "top_p": 0.9
+}
+```
+
+Server -> client events:
+- `{"type":"start","id":"...","model":"..."}` 
+- `{"type":"delta","content":"..."}` (live token chunks as generated)
+- `{"type":"tool_calls","tool_calls":[...]}` (when tool call is requested)
+- `{"type":"done","finish_reason":"stop|tool_calls","usage":{...}}`
+- `{"type":"error","detail":"..."}`
+
+Notes:
+- Multiple users can connect at once (one WebSocket per user). GPU generation is serialized safely under a lock to avoid CUDA contention; requests are handled live per connection.
+- When `tools` are provided, server uses the tool-call-safe path and returns a `tool_calls` event (with full args/params) so the client can execute the tool and send the tool result back as next `messages`.
+- Existing HTTP `/v1/chat/completions` remains unchanged.

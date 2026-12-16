@@ -1,16 +1,17 @@
 import os
 import asyncio
+import json
 import logging
 from contextlib import asynccontextmanager
 import uuid
 import time
 from typing import Any, Dict, List, Optional, Union, Literal
 
-from fastapi import FastAPI, HTTPException, Response
+from fastapi import FastAPI, HTTPException, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
-from model_engine import generate, load_model, MODEL_ID, QUANT_MODE, MAX_CONCURRENCY
+from model_engine import generate, generate_stream, load_model, MODEL_ID, QUANT_MODE, MAX_CONCURRENCY
 
 _readiness = "loading"
 logger = logging.getLogger(__name__)
@@ -247,6 +248,108 @@ async def list_models():
         "object": "list",
         "data": [{"id": MODEL_ID, "object": "model", "owned_by": "local"}],
     }
+
+
+# -----------------------
+# WebSocket: live streaming chat (multi-user)
+# -----------------------
+
+@app.websocket("/ws/chat")
+async def ws_chat(websocket: WebSocket):
+    """
+    Live WebSocket chat.
+    Client sends JSON:
+      {"messages":[...], "tools":[...], "max_tokens":512, "temperature":0.7, "top_p":0.9}
+    Server emits JSON events:
+      {"type":"start","id":"...","model":"..."}
+      {"type":"delta","content":"..."}          (live tokens while generating)
+      {"type":"tool_calls","tool_calls":[...]}   (when model requests tool/function call)
+      {"type":"done","finish_reason":"stop|tool_calls","usage":{...}}
+      {"type":"error","detail":"..."}
+    Supports multiple concurrent users (each connection independent; GPU access serialized safely).
+    """
+    await websocket.accept()
+    try:
+        while True:
+            raw = await websocket.receive_text()
+            try:
+                req = json.loads(raw)
+            except Exception:
+                await websocket.send_json({"type": "error", "detail": "Invalid JSON"})
+                continue
+
+            messages = req.get("messages")
+            if not isinstance(messages, list) or not messages:
+                await websocket.send_json({"type": "error", "detail": "messages must be a non-empty list"})
+                continue
+
+            tools = req.get("tools")
+            if tools is not None and not isinstance(tools, list):
+                await websocket.send_json({"type": "error", "detail": "tools must be a list"})
+                continue
+            tool_choice = req.get("tool_choice")
+            if tool_choice == "none":
+                tools = None
+
+            max_tokens = int(req.get("max_tokens", 512))
+            temperature = float(req.get("temperature", 0.7))
+            top_p = float(req.get("top_p", 0.9))
+            req_id = f"chatcmpl-{uuid.uuid4().hex}"
+
+            if _readiness != "ready":
+                await websocket.send_json({"type": "error", "detail": "Model is not ready"})
+                continue
+
+            await websocket.send_json({"type": "start", "id": req_id, "model": req.get("model") or MODEL_ID})
+
+            try:
+                if tools:
+                    # Tool-call mode: generate full response then parse tool calls reliably.
+                    result = await generate(
+                        messages=messages,
+                        tools=tools,
+                        max_new_tokens=max_tokens,
+                        temperature=temperature,
+                        top_p=top_p,
+                    )
+                    tool_calls = result.get("tool_calls")
+                    if tool_calls:
+                        await websocket.send_json({"type": "tool_calls", "tool_calls": tool_calls})
+                        await websocket.send_json({"type": "done", "finish_reason": "tool_calls", "usage": result["usage"]})
+                    else:
+                        text = result.get("text", "")
+                        if text:
+                            await websocket.send_json({"type": "delta", "content": text})
+                        await websocket.send_json({"type": "done", "finish_reason": "stop", "usage": result["usage"]})
+                else:
+                    # Live streaming mode: emit tokens as they are generated.
+                    chunks: List[str] = []
+                    async for chunk in generate_stream(
+                        messages=messages,
+                        tools=None,
+                        max_new_tokens=max_tokens,
+                        temperature=temperature,
+                        top_p=top_p,
+                    ):
+                        chunks.append(chunk)
+                        await websocket.send_json({"type": "delta", "content": chunk})
+                    full_text = "".join(chunks)
+                    # Best-effort usage estimate (streaming path doesn't return token counts)
+                    usage = {"prompt_tokens": None, "completion_tokens": None, "total_tokens": None}
+                    await websocket.send_json({"type": "done", "finish_reason": "stop", "usage": usage, "text": full_text})
+            except ValueError as e:
+                await websocket.send_json({"type": "error", "detail": str(e)})
+            except Exception:
+                logger.exception("WebSocket generation failed")
+                await websocket.send_json({"type": "error", "detail": "Generation failed"})
+    except WebSocketDisconnect:
+        return
+    except Exception:
+        logger.exception("WebSocket error")
+        try:
+            await websocket.close()
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":
