@@ -86,6 +86,9 @@ def load_model():
 
         token = os.getenv("HF_TOKEN") or None
         config = AutoConfig.from_pretrained(source, token=token)
+        if config.model_type == "gemma3n" and quant_config is not None:
+            # AltUp mutates coefficient weights; keep these layers floating-point.
+            quant_config.llm_int8_skip_modules = ["lm_head", "prediction_coefs", "correction_coefs", "modality_router"]
         processor = None
         model_kwargs: Dict[str, Any] = {
             "device_map": DEVICE_MAP,
