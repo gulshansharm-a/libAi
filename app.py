@@ -272,10 +272,18 @@ async def ws_chat(websocket: WebSocket):
     try:
         while True:
             raw = await websocket.receive_text()
+            turn_started = time.perf_counter()
             try:
                 req = json.loads(raw)
             except Exception:
                 await websocket.send_json({"type": "error", "detail": "Invalid JSON"})
+                continue
+
+            if not isinstance(req, dict):
+                await websocket.send_json({"type": "error", "detail": "Expected a JSON object"})
+                continue
+            if req.get("type") == "ping":
+                await websocket.send_json({"type": "pong"})
                 continue
 
             messages = req.get("messages")
@@ -324,6 +332,7 @@ async def ws_chat(websocket: WebSocket):
                 else:
                     # Live streaming mode: emit tokens as they are generated.
                     chunks: List[str] = []
+                    first_delta_ms = None
                     async for chunk in generate_stream(
                         messages=messages,
                         tools=None,
@@ -332,11 +341,17 @@ async def ws_chat(websocket: WebSocket):
                         top_p=top_p,
                     ):
                         chunks.append(chunk)
-                        await websocket.send_json({"type": "delta", "content": chunk})
+                        event = {"type": "delta", "content": chunk}
+                        if first_delta_ms is None:
+                            first_delta_ms = round((time.perf_counter() - turn_started) * 1000, 2)
+                            event["first_delta_ms"] = first_delta_ms
+                        await websocket.send_json(event)
                     full_text = "".join(chunks)
                     # Best-effort usage estimate (streaming path doesn't return token counts)
                     usage = {"prompt_tokens": None, "completion_tokens": None, "total_tokens": None}
-                    await websocket.send_json({"type": "done", "finish_reason": "stop", "usage": usage, "text": full_text})
+                    await websocket.send_json({"type": "done", "finish_reason": "stop", "usage": usage, "text": full_text,
+                                               "first_delta_ms": first_delta_ms,
+                                               "total_ms": round((time.perf_counter() - turn_started) * 1000, 2)})
             except ValueError as e:
                 await websocket.send_json({"type": "error", "detail": str(e)})
             except Exception:
@@ -350,6 +365,53 @@ async def ws_chat(websocket: WebSocket):
             await websocket.close()
         except Exception:
             pass
+
+
+_ws_benchmark_lock = asyncio.Lock()
+
+
+@app.post("/v1/diagnostics/ws")
+async def ws_benchmark():
+    """Bounded real WebSocket loopback benchmark on this worker (not public ingress)."""
+    _require_ready()
+    if _ws_benchmark_lock.locked():
+        raise HTTPException(status_code=429, detail="Benchmark already running")
+    import websockets
+    url = f"ws://127.0.0.1:{int(os.getenv('PORT', '8000'))}/ws/chat"
+    samples = []
+    async with _ws_benchmark_lock:
+        try:
+            async with asyncio.timeout(90):
+                started = time.perf_counter()
+                async with websockets.connect(url, open_timeout=5, close_timeout=2) as socket:
+                    connect_ms = round((time.perf_counter() - started) * 1000, 2)
+                    await socket.send(json.dumps({"type": "ping"}))
+                    if json.loads(await socket.recv()).get("type") != "pong":
+                        raise RuntimeError("Heartbeat failed")
+                    for _ in range(2):
+                        t = time.perf_counter()
+                        await socket.send(json.dumps({"messages": [{"role": "user", "content": "Explain photosynthesis in one sentence."}], "max_tokens": 32, "temperature": 0}))
+                        first = None
+                        chunks = []
+                        while True:
+                            event = json.loads(await socket.recv())
+                            if event.get("type") == "error":
+                                raise RuntimeError("Benchmark generation failed")
+                            if event.get("type") == "delta" and event.get("content"):
+                                if first is None:
+                                    first = round((time.perf_counter() - t) * 1000, 2)
+                                chunks.append(event["content"])
+                            elif event.get("type") == "done":
+                                break
+                        if first is None:
+                            raise RuntimeError("No visible delta")
+                        samples.append({"first_delta_ms": first, "total_ms": round((time.perf_counter() - t) * 1000, 2), "chunks": len(chunks), "text": "".join(chunks)})
+        except TimeoutError:
+            raise HTTPException(status_code=504, detail="WebSocket benchmark timed out")
+        except Exception:
+            logger.exception("WebSocket benchmark failed")
+            raise HTTPException(status_code=502, detail="WebSocket benchmark failed")
+    return {"scope": "worker_loopback_ws", "connect_ms": connect_ms, "heartbeat": "pong", "samples": samples}
 
 
 if __name__ == "__main__":
