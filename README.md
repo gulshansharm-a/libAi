@@ -1,8 +1,8 @@
-﻿# Gemma 4B (4-bit) local API
+# Gemma 3n E4B (4-bit) inference API
 
 Multi-user FastAPI server that loads a Gemma E4B model in **4-bit quantization** (bitsandbytes NF4) on GPU and exposes an OpenAI-style API with **function/tool calling** support.
 
-> Note: "Gemma 4 E4B" is not an official public model name. This project defaults to `google/gemma-3n-E4B-it` (Gemma 3n E4B). You can switch to another Gemma 4B variant (e.g. `google/gemma-3-4b-it`) via `MODEL_ID`.
+The default checkpoint is `google/gemma-3n-E4B-it` (Gemma 3n E4B). This is a text-only HTTP API, even though the underlying checkpoint can support multimodal inputs. See [RunPod deployment](RUNPOD.md) for GPU container setup.
 
 ## What this includes
 - `app.py` — FastAPI server (`/v1/chat/completions`, `/v1/completions`, `/health`)
@@ -124,3 +124,40 @@ Then send the tool result back (OpenAI-style) to get the final answer:
 - `QUANT_MODE=4bit` — 4-bit NF4 quantization (set `8bit` or `none` to change)
 - `MAX_CONCURRENCY` — parallel generations allowed
 - `DEVICE_MAP=auto` — automatically places model on GPU
+
+
+## Readiness and resource limits
+
+- `GET /ping`: 204 while loading, 200 when loaded, 503 on initialization failure.
+- `GET /health`: existing diagnostics plus a readiness boolean.
+- Generation returns 503 until loading completes. Check worker logs on startup failure and restart after fixing configuration.
+- Requests exceeding `MAX_CONTEXT_TOKENS` (input plus requested output, after the output cap) return HTTP 400. Output is capped by `MAX_NEW_TOKENS`. For long books use external retrieval and send the relevant excerpts.
+- Default `MAX_CONCURRENCY=1` is intentionally conservative. This is not continuous batching. Streaming remains unsupported; `stream=true` returns HTTP 400.
+- Environment variables supplied by the platform take priority over local .env. Keep tokens out of source control.
+- See [RUNPOD.md](RUNPOD.md) for deployment and verification.
+## WebSocket live chat (multi-user)
+
+Endpoint: `ws://<host>:8000/ws/chat` (or `wss://...` behind TLS/proxy)
+
+Client -> server (JSON per message):
+```json
+{
+  "messages": [{"role":"user","content":"Hello"}],
+  "tools": [],
+  "max_tokens": 256,
+  "temperature": 0.7,
+  "top_p": 0.9
+}
+```
+
+Server -> client events:
+- `{"type":"start","id":"...","model":"..."}` 
+- `{"type":"delta","content":"..."}` (live token chunks as generated)
+- `{"type":"tool_calls","tool_calls":[...]}` (when tool call is requested)
+- `{"type":"done","finish_reason":"stop|tool_calls","usage":{...}}`
+- `{"type":"error","detail":"..."}`
+
+Notes:
+- Multiple users can connect at once (one WebSocket per user). GPU generation is serialized safely under a lock to avoid CUDA contention; requests are handled live per connection.
+- When `tools` are provided, server uses the tool-call-safe path and returns a `tool_calls` event (with full args/params) so the client can execute the tool and send the tool result back as next `messages`.
+- Existing HTTP `/v1/chat/completions` remains unchanged.
