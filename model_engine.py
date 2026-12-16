@@ -455,6 +455,7 @@ async def generate_stream(
                     model.generate(**gen_kwargs)
             except Exception as e:
                 err.append(e)
+                streamer.on_finalized_text("", stream_end=True)
 
         fut = loop.run_in_executor(None, _run)
         sentinel = object()
