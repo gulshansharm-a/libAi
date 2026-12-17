@@ -1,12 +1,10 @@
-"""Speech-to-speech engine: IndicConformer STT -> Gemma LLM -> Maya2 GGUF TTS.
+"""Speech-to-speech audio and sentence streaming for IndicConformer and Maya2."""
 
-Designed for concurrent callers: STT runs in worker threads (ONNX Runtime CPU,
-bounded thread count), the LLM goes through model_engine's llama-server batching,
-and TTS streams from a llama-server with `--parallel 10` slots.
-"""
-
+from contextlib import aclosing
 import io
 import os
+import re
+import struct
 import time
 import math
 import asyncio
@@ -30,9 +28,11 @@ DEFAULT_VOICE = os.getenv("VOICE_NAME", "Ahana")
 TARGET_SR = 16000
 TTS_SR = int(os.getenv("TTS_SAMPLE_RATE", "24000"))
 STT_THREADS = int(os.getenv("STT_INTRA_THREADS", "4"))
+SPEECH_TEXT_LIMIT = 500
+SENTENCE_END = re.compile(r"""(?:[।॥!?！？。]+|\.{2,}|[.](?=\s|["'”’)\]]+\s))["'”’)\]]*""")
 
 DEFAULT_SYSTEM = (
-    "You are a helpful voice assistant. Reply in the same language as the user, "
+    "You are a helpful voice assistant. For spoken replies, use the same language as the user, "
     "in at most 2 short natural spoken sentences. Plain text only: no markdown, "
     "no bullet points, no headings, no links, no citations."
 )
@@ -155,7 +155,32 @@ def clean_speech_text(text: str) -> str:
         lines.append(s)
     out = " ".join(lines)
     out = out.replace("**", "").replace("__", "").replace("`", "")
-    return " ".join(out.split())[:500]
+    return " ".join(out.split())[:SPEECH_TEXT_LIMIT]
+
+
+async def speech_sentences(chunks) -> AsyncIterator[tuple[str, float]]:
+    """Turn Qwen text deltas into ordered, speakable sentences."""
+    pending = ""
+    remaining = SPEECH_TEXT_LIMIT
+    first_token_ms = 0.0
+    async with aclosing(chunks):
+        async for chunk in chunks:
+            if chunk.get("done"):
+                break
+            first_token_ms = chunk["first_token_ms"]
+            pending += chunk["content"]
+            while boundary := SENTENCE_END.search(pending):
+                end = boundary.end()
+                sentence = clean_speech_text(pending[:end])[:remaining]
+                pending = pending[end:]
+                if sentence:
+                    yield sentence, first_token_ms
+                    remaining -= len(sentence) + 1
+                    if remaining <= 0:
+                        return
+        tail = clean_speech_text(pending)[:remaining]
+        if tail:
+            yield tail, first_token_ms
 
 
 # -----------------------
@@ -209,12 +234,33 @@ async def tts_stream(
                     if chunk:
                         yield chunk
 
-    if response_format == "pcm16":
-        async for out in _pcm_to_pcm16(_raw()):
-            yield out
-    else:
-        async for chunk in _raw():
+    async with aclosing(_raw()) as raw:
+        chunks = _pcm_to_pcm16(raw) if response_format == "pcm16" else raw
+        async for chunk in chunks:
             yield chunk
+
+
+async def stream_sentence_audio(first, sentences, lang, voice, response_format):
+    """Emit one continuous audio stream while Qwen generates subsequent text."""
+    pcm_format = "pcm16" if response_format == "wav" else response_format
+    wav_header_pending = response_format == "wav"
+    sentence = first
+    async with aclosing(sentences):
+        while sentence is not None:
+            text, _ = sentence
+            async with aclosing(tts_stream(text, lang, voice, pcm_format)) as audio:
+                async for chunk in audio:
+                    if wav_header_pending:
+                        # Streaming WAV has an unknown length. Write one header for
+                        # the whole reply, rather than one header per sentence.
+                        yield struct.pack(
+                            "<4sI4s4sIHHIIHH4sI",
+                            b"RIFF", 0xFFFFFFFF, b"WAVE", b"fmt ", 16,
+                            1, 1, TTS_SR, TTS_SR * 2, 2, 16, b"data", 0xFFFFFFFF,
+                        )
+                        wav_header_pending = False
+                    yield chunk
+            sentence = await anext(sentences, None)
 
 
 def pcm16_to_wav(pcm: bytes, sample_rate: int = TTS_SR) -> bytes:

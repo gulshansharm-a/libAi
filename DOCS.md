@@ -12,6 +12,7 @@ See [README.md](README.md) for installation and [IMPLEMENTATION.md](IMPLEMENTATI
 | `POST /v1/completions` | Single `prompt`, with `max_tokens`, `temperature` and `top_p`; returns JSON |
 | `POST /v1/speech-to-speech` | Multipart recording to streamed audio, or a JSON tool call |
 | `POST /v1/speech-to-speech/json` | Same speech API with base64 input |
+| `WS /v1/speech-to-speech/live` | Live PCM16 input, partial transcripts, and streamed audio output |
 | `GET /v1/voice/status` | Configured voice backends and whether STT is loaded |
 | `GET /docs` | Interactive OpenAPI docs |
 | `GET /demo` | Browser streaming demo |

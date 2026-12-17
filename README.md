@@ -1,6 +1,6 @@
 # libAi — Qwen chat and Maya2 speech-to-speech
 
-This deployment uses **Qwen3.5-9B Q4_K_M**, **AI4Bharat IndicConformer 600M**, and **Maya2 Native Q8_0**. Chat can stream text over SSE. Speech requests upload one complete recording; the reply is synthesized and streamed as audio.
+This deployment uses **Qwen3.5-9B Q4_K_M**, **AI4Bharat IndicConformer 600M**, and **Maya2 Native Q8_0**. Chat can stream text over SSE. Speech accepts a complete recording over HTTP or live audio chunks over a WebSocket, then streams the spoken reply sentence by sentence.
 
 - **[IMPLEMENTATION.md](IMPLEMENTATION.md):** Request parameters, browser integration, and function/tool calls for both APIs.
 - **[DOCS.md](DOCS.md):** Deployment reference, service logs, and GPU benchmarks.

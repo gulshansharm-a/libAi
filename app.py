@@ -3,15 +3,17 @@ import json
 import uuid
 import time
 import asyncio
+from contextlib import aclosing, suppress
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union, Literal
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
-from fastapi import FastAPI, HTTPException, File, Form, UploadFile
+from fastapi import FastAPI, HTTPException, File, Form, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError, model_validator
 from dotenv import load_dotenv
+from starlette.background import BackgroundTask
 
 load_dotenv(os.path.join(os.path.dirname(__file__), ".env"))
 
@@ -190,6 +192,36 @@ class SpeechJsonRequest(SpeechOptions):
     audio_b64: str
 
 
+class LiveSpeechStart(BaseModel):
+    type: Literal["start"]
+    options: SpeechOptions = Field(default_factory=SpeechOptions)
+
+    @model_validator(mode="before")
+    @classmethod
+    def collect_options(cls, value):
+        if isinstance(value, dict) and isinstance(value.get("options", {}), dict):
+            fields = {key: item for key, item in value.items() if key not in ("type", "options")}
+            return {"type": value.get("type"), "options": {**fields, **value.get("options", {})}}
+        return value
+
+
+class LiveToolResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: Optional[Literal["tool_result"]] = None
+    role: Literal["tool"] = "tool"
+    tool_call_id: str
+    name: Optional[str] = None
+    content: JsonValue
+    tool_choice: Optional[Literal["auto", "none"]] = None
+
+    @model_validator(mode="after")
+    def require_result_marker(self):
+        if self.type is None and "role" not in self.model_fields_set:
+            raise ValueError("Send type=tool_result or role=tool")
+        return self
+
+
 # -----------------------
 # Routes
 # -----------------------
@@ -290,6 +322,7 @@ async def generate_reply(options, messages):
     tools = options.selected_tools()
     required = options.tool_choice == "required" or isinstance(options.tool_choice, ToolSelection)
     if required:
+        messages = list(messages)
         instruction = "For this turn you must respond by calling one of the supplied functions."
         if messages and messages[0]["role"] == "system":
             messages[0] = {**messages[0], "content": f'{messages[0].get("content", "")}\n{instruction}'}
@@ -398,7 +431,7 @@ async def _speech_to_speech_response(
     options: SpeechOptions,
 ):
     """Full audio in -> STT -> LLM -> streaming TTS out."""
-    from voice_engine import DEFAULT_SYSTEM, clean_speech_text, transcribe_sync, tts_stream
+    from voice_engine import transcribe_sync
 
     if not data:
         raise HTTPException(status_code=400, detail="Empty audio payload")
@@ -409,7 +442,11 @@ async def _speech_to_speech_response(
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"STT failed: {exc}")
     stt_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    return await _speech_from_transcript(transcript, stt_ms, options)
 
+
+def _speech_messages(transcript: str, options: SpeechOptions):
+    from voice_engine import DEFAULT_SYSTEM
     if not transcript.strip():
         raise HTTPException(status_code=422, detail="No speech detected in audio")
 
@@ -418,48 +455,74 @@ async def _speech_to_speech_response(
         prompt = prompt.replace("{transcript}", transcript) if "{transcript}" in prompt else f"{prompt}\n\n{transcript}"
     elif not options.messages or options.messages[-1].role != "tool":
         prompt = transcript
-        if options.system is None and not options.messages:
+        if options.system is None and not options.messages and not options.selected_tools():
             prompt += "\n\nAnswer in at most 2 short sentences, plain text only, no markdown, no lists, no citations."
-    messages = conversation_messages(options, prompt, DEFAULT_SYSTEM)
+    return conversation_messages(options, prompt, DEFAULT_SYSTEM)
+
+
+async def _speech_from_transcript(transcript: str, stt_ms: float, options: SpeechOptions, *, messages=None):
+    from voice_engine import TTS_SR, clean_speech_text, speech_sentences, stream_sentence_audio, tts_stream
+
+    if messages is None:
+        messages = _speech_messages(transcript, options)
     started = time.perf_counter()
+    response_format = options.response_format
+    sentence_mode = not options.selected_tools()
+    cleanup = None
     try:
-        result = await generate_reply(options, messages)
+        if sentence_mode:
+            sentences = speech_sentences(generate_stream(
+                messages=messages,
+                max_new_tokens=options.max_tokens,
+                **options.generation_options(),
+            ))
+            first = await anext(sentences, None)
+            if first is None:
+                raise HTTPException(status_code=502, detail="Model returned no speakable text")
+            text, first_token_ms = first
+            cleanup = BackgroundTask(sentences.aclose)
+            audio = stream_sentence_audio(first, sentences, options.lang, options.voice, response_format)
+        else:
+            # Tool-enabled turns need a complete reply to distinguish JSON calls from speech.
+            result = await generate_reply(options, messages)
+            if result["tool_calls"]:
+                return JSONResponse({
+                    "finish_reason": "tool_calls",
+                    "transcript": transcript,
+                    "message": {"role": "assistant", "content": None, "tool_calls": result["tool_calls"]},
+                    "usage": result["usage"],
+                })
+            text = clean_speech_text(result["text"])
+            if not text:
+                raise HTTPException(status_code=502, detail="Model returned no speakable text")
+            first_token_ms = result["usage"].get("first_token_ms", 0)
+            audio = tts_stream(text, options.lang, options.voice, response_format)
     except HTTPException:
         raise
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"LLM failed: {exc}")
+        raise HTTPException(status_code=500, detail=f"LLM failed: {exc}") from exc
     llm_ms = round((time.perf_counter() - started) * 1000, 2)
-    usage = result["usage"]
-    if result["tool_calls"]:
-        return JSONResponse({
-            "finish_reason": "tool_calls",
-            "transcript": transcript,
-            "message": {"role": "assistant", "content": None, "tool_calls": result["tool_calls"]},
-            "usage": usage,
-        })
-    text = clean_speech_text(result["text"])
-    if not text:
-        raise HTTPException(status_code=502, detail="Model returned no speakable text")
-    response_format = options.response_format
 
     headers = {
         "X-Transcript": quote(transcript[:600], safe=""),
         "X-Assistant-Text": quote(text[:600], safe=""),
+        "X-Assistant-Text-Partial": str(sentence_mode).lower(),
         "X-Stt-Ms": str(stt_ms),
         "X-Llm-Ms": str(llm_ms),
-        "X-First-Token-Ms": str(usage.get("first_token_ms", 0)),
-        "X-Audio-Sample-Rate": "24000",
+        "X-First-Token-Ms": str(first_token_ms),
+        "X-Audio-Sample-Rate": str(TTS_SR),
         "X-Response-Format": response_format,
         "Access-Control-Expose-Headers": (
-            "X-Transcript,X-Assistant-Text,X-Stt-Ms,X-Llm-Ms,X-First-Token-Ms,"
+            "X-Transcript,X-Assistant-Text,X-Assistant-Text-Partial,X-Stt-Ms,X-Llm-Ms,X-First-Token-Ms,"
             "X-Audio-Sample-Rate,X-Response-Format"
         ),
     }
     media_type = "audio/wav" if response_format == "wav" else "audio/pcm"
     return StreamingResponse(
-        tts_stream(text, options.lang, options.voice, response_format),
+        audio,
         media_type=media_type,
         headers=headers,
+        background=cleanup,
     )
 
 
@@ -496,6 +559,164 @@ async def speech_to_speech_json(req: SpeechJsonRequest):
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Invalid base64 audio: {exc}")
     return await _speech_to_speech_response(data, req)
+
+
+async def read_live_tool_results(socket: WebSocket, message):
+    pending = {call["id"] for call in message["tool_calls"]}
+    received = {}
+    next_choice = "auto"
+    try:
+        async with asyncio.timeout(60):
+            while pending:
+                event = await socket.receive()
+                if event["type"] == "websocket.disconnect":
+                    raise WebSocketDisconnect()
+                if event.get("text") is None:
+                    raise HTTPException(400, "Send JSON tool results after a tool call")
+                result = LiveToolResult.model_validate_json(event["text"])
+                if result.tool_call_id not in pending:
+                    raise HTTPException(400, "Unknown or duplicate tool_call_id")
+                pending.remove(result.tool_call_id)
+                content = result.content
+                received[result.tool_call_id] = content if isinstance(content, str) else json.dumps(
+                    content, ensure_ascii=False
+                )
+                if result.tool_choice is not None:
+                    next_choice = result.tool_choice
+    except TimeoutError as exc:
+        raise HTTPException(408, "Timed out waiting for tool results") from exc
+    return [
+        {"role": "tool", "tool_call_id": call["id"], "content": received[call["id"]]}
+        for call in message["tool_calls"]
+    ], next_choice
+
+
+@app.websocket("/v1/speech-to-speech/live")
+async def speech_to_speech_live(socket: WebSocket):
+    """Accept live 16 kHz mono PCM16 and return transcript events plus streamed audio."""
+    from voice_engine import TARGET_SR, pcm16_to_wav, transcribe_sync
+
+    audio = bytearray()
+    bytes_per_second = TARGET_SR * 2
+    max_audio_bytes = 30 * bytes_per_second
+    last_partial_at = 0
+    partial = None
+    await socket.accept()
+
+    async def recognize(pcm: bytes):
+        started = time.perf_counter()
+        transcript = await asyncio.to_thread(
+            transcribe_sync, pcm16_to_wav(pcm, TARGET_SR), config.options.lang, "ctc"
+        )
+        return transcript, round((time.perf_counter() - started) * 1000, 2)
+
+    async def send_partial(pcm: bytes):
+        transcript, ms = await recognize(pcm)
+        await socket.send_json({"type": "partial_transcript", "text": transcript})
+        return transcript, ms
+
+    try:
+        event = await asyncio.wait_for(socket.receive(), timeout=30)
+        if event["type"] == "websocket.disconnect":
+            return
+        if event.get("text") is None:
+            raise HTTPException(400, "Send a JSON start message before audio")
+        config = LiveSpeechStart.model_validate_json(event["text"])
+        await socket.send_json({"type": "ready", "input_format": "pcm16", "sample_rate": TARGET_SR})
+        while True:
+            try:
+                event = await asyncio.wait_for(socket.receive(), timeout=1.5 if audio else 30)
+            except TimeoutError:
+                if audio:
+                    break
+                raise HTTPException(408, "No audio received")
+            if event["type"] == "websocket.disconnect":
+                return
+            if event.get("bytes") is None:
+                command = json.loads(event.get("text") or "{}")
+                if command == {"type": "stop"}:
+                    break
+                raise HTTPException(400, "Send binary PCM16 chunks or a stop message")
+            chunk = event["bytes"]
+            if not chunk or len(chunk) % 2:
+                raise HTTPException(400, "Audio chunks must contain whole PCM16 samples")
+            if len(audio) + len(chunk) > max_audio_bytes:
+                raise HTTPException(413, "Live audio is limited to 30 seconds")
+            audio.extend(chunk)
+            if len(audio) - last_partial_at >= bytes_per_second and (partial is None or partial.done()):
+                if partial is not None:
+                    await partial
+                last_partial_at = len(audio)
+                partial = asyncio.create_task(send_partial(bytes(audio)))
+
+        if not audio:
+            raise HTTPException(400, "Empty audio payload")
+        if partial is not None:
+            transcript, stt_ms = await partial
+        if partial is None or last_partial_at != len(audio):
+            transcript, stt_ms = await recognize(bytes(audio))
+        await socket.send_json({"type": "final_transcript", "text": transcript, "stt_ms": stt_ms})
+
+        options = config.options
+        messages = _speech_messages(transcript, options)
+        used_ids = {
+            call["id"] for message in messages for call in message.get("tool_calls", [])
+        }
+        for tool_round in range(9):
+            response = await _speech_from_transcript(transcript, stt_ms, options, messages=messages)
+            if not isinstance(response, JSONResponse):
+                break
+            if tool_round == 8:
+                raise HTTPException(422, "Live speech exceeded 8 tool-call rounds")
+            payload = json.loads(response.body)
+            message = payload["message"]
+            for call in message["tool_calls"]:
+                if not isinstance(call["id"], str) or not call["id"] or call["id"] in used_ids:
+                    call["id"] = f"call_{uuid.uuid4().hex}"
+                used_ids.add(call["id"])
+            await socket.send_json({
+                "type": "tool_calls",
+                **payload,
+                "choices": [{"index": 0, "message": message, "finish_reason": "tool_calls"}],
+            })
+            results, next_choice = await read_live_tool_results(socket, message)
+            messages.extend([message, *results])
+            options = options.model_copy(update={"tool_choice": next_choice})
+
+        try:
+            async with aclosing(response.body_iterator) as stream:
+                await socket.send_json({
+                    "type": "audio_start",
+                    "format": options.response_format,
+                    "sample_rate": int(response.headers["X-Audio-Sample-Rate"]),
+                    "assistant_text": unquote(response.headers["X-Assistant-Text"]),
+                    "assistant_text_partial": response.headers["X-Assistant-Text-Partial"] == "true",
+                    "first_token_ms": float(response.headers["X-First-Token-Ms"]),
+                    "llm_ms": float(response.headers["X-Llm-Ms"]),
+                })
+                async for chunk in stream:
+                    await socket.send_bytes(chunk)
+        finally:
+            if response.background is not None:
+                await response.background()
+        await socket.send_json({"type": "done"})
+        await socket.close()
+    except (WebSocketDisconnect, OSError):
+        pass
+    except (ValidationError, ValueError, HTTPException, TimeoutError) as exc:
+        detail = exc.detail if isinstance(exc, HTTPException) else str(exc) or "Start message timed out"
+        with suppress(WebSocketDisconnect, OSError):
+            await socket.send_json({"type": "error", "detail": detail})
+            await socket.close(code=1008)
+    except Exception:
+        with suppress(WebSocketDisconnect, OSError):
+            await socket.send_json({"type": "error", "detail": "Live speech processing failed"})
+            await socket.close(code=1011)
+    finally:
+        if partial is not None:
+            partial.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await partial
 
 
 @app.get("/v1/voice/status")
