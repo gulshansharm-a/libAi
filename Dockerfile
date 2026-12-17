@@ -13,7 +13,7 @@ RUN set -eux; \
     test -x "$py"; test -x "$cli"; \
     "$py" -c 'import fastapi, uvicorn, httpx, websockets, vllm; print("libAi runtime imports OK")'; \
     "$py" -m py_compile /app/app.py /app/model_engine.py /app/launch_vllm.py; \
-    "$cli" --version; \
+    "$py" -c 'from importlib.metadata import version; print("vLLM package:", version("vllm"))'; \
     printf '#!/bin/sh\nset -eu\necho "libAi startup: launching vLLM and API gateway" >&2\nexport PATH="%s:$PATH"\nexec "%s" -u /app/launch_vllm.py\n' "$(dirname "$cli")" "$py" > /usr/local/bin/libai-start; \
     chmod 0755 /usr/local/bin/libai-start; \
     /bin/sh -n /usr/local/bin/libai-start
