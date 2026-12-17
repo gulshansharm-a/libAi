@@ -18,8 +18,8 @@ load_dotenv(os.path.join(os.path.dirname(__file__), ".env"))
 from model_engine import generate, generate_stream, load_model, MODEL_ID, QUANT_MODE, MAX_CONCURRENCY
 
 app = FastAPI(
-    title="Gemma 3n E4B Inference API",
-    description="Multi-user API for Gemma 3n E4B (Q4_K_M GGUF via llama.cpp) with function/tool calling support.",
+    title="Qwen3.5-9B Inference API",
+    description="Multi-user text and speech API for Qwen3.5-9B (Q4_K_M GGUF via llama.cpp).",
     version="1.0.0",
 )
 
@@ -268,7 +268,7 @@ async def chat_completions(req: ChatCompletionRequest):
     return ChatCompletionResponse(
         id=f"chatcmpl-{uuid.uuid4().hex}",
         created=int(time.time()),
-        model=req.model or MODEL_ID,
+        model=MODEL_ID,
         choices=[ChatCompletionChoice(index=0, message=message, finish_reason=finish_reason)],
         usage=Usage(**result["usage"]),
     )
@@ -315,7 +315,6 @@ async def _chat_sse_stream(req: ChatCompletionRequest):
     """OpenAI-style SSE generator for `stream=true` chat requests."""
     cid = f"chatcmpl-{uuid.uuid4().hex}"
     created = int(time.time())
-    model = req.model or MODEL_ID
     messages = conversation_messages(req, req.prompt)
 
     def frame(delta: Dict[str, Any], finish: Optional[str] = None, usage=None) -> str:
@@ -323,7 +322,7 @@ async def _chat_sse_stream(req: ChatCompletionRequest):
             "id": cid,
             "object": "chat.completion.chunk",
             "created": created,
-            "model": model,
+            "model": MODEL_ID,
             "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
         }
         if usage is not None:

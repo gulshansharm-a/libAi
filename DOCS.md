@@ -20,7 +20,7 @@ See [README.md](README.md) for installation and [IMPLEMENTATION.md](IMPLEMENTATI
 
 ## Vast.ai setup
 
-The app binds to `127.0.0.1:18000`, Gemma to `127.0.0.1:18001`, and Maya2 to `127.0.0.1:18002`. The Vast Caddy edge exposes the app via the portal's authenticated route. For external calls, use the instance's current portal URL and its bearer token. The Cloudflare quick-tunnel entry is optional and can be unavailable while provisioning is rate-limited.
+The app binds to `127.0.0.1:18000`, Qwen to `127.0.0.1:18001`, and Maya2 to `127.0.0.1:18002`. The Vast Caddy edge exposes the app via the portal's authenticated route. For external calls, use the instance's current portal URL and its bearer token. The Cloudflare quick-tunnel entry is optional and can be unavailable while provisioning is rate-limited.
 
 | Supervisor program | Configuration | Log |
 |---|---|---|
@@ -28,11 +28,15 @@ The app binds to `127.0.0.1:18000`, Gemma to `127.0.0.1:18001`, and Maya2 to `12
 | `libai-llama` | `/opt/supervisor-scripts/libai-llama.sh` | `/var/log/portal/libai-llama.log` |
 | `libai-tts` | `/opt/supervisor-scripts/libai-tts.sh` | `/var/log/portal/libai-tts.log` |
 
-Gemma uses `--parallel 10`; Maya2 uses `--parallel 4`. Keep one FastAPI worker so there is one resident STT model. `STT_INTRA_THREADS` controls the CPU thread count for each ONNX session; the default is 4.
+Qwen uses `--parallel 10`; Maya2 uses `--parallel 4`. Keep one FastAPI worker so there is one resident STT model. `STT_INTRA_THREADS` controls the CPU thread count for each ONNX session; the default is 4.
 
-## Recorded RTX 3060 measurements
+## Qwen on RTX 3060
 
-These were separate load tests on the deployed setup, before the new chat SSE and request options. Timing varies with the length of the prompt, recording and generated response.
+With 10 simultaneous short text requests, all 10 completed in 1.48 s at 151 completion tokens/s aggregate, with 574 ms average estimated LLM TTFT. A separate 10-request speech run with 4 TTS slots completed all 10 in 23.0 s; first audio arrived in 5.6–19.3 s (13.3 s average). Total GPU memory peaked at 10,386 MiB during that speech run.
+
+## Historical Gemma measurements
+
+These historical tests used Gemma before the switch to Qwen. Timing varies with the length of the prompt, recording and generated response.
 
 | Workload | Result |
 |---|---|

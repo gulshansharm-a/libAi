@@ -1,6 +1,6 @@
 # Implement chat and speech-to-speech
 
-Both endpoints take LLM settings **per request**. Settings do not change the loaded model or affect other callers.
+Both endpoints take LLM settings **per request**. Settings do not change the loaded Qwen model or affect other callers. Chat accepts `model` for client compatibility; the response identifies the model actually serving the request.
 
 | Control | Chat JSON | Voice JSON | Voice multipart |
 |---|---|---|---|

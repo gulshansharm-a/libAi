@@ -9,8 +9,7 @@ from typing import Any, AsyncIterator, Dict, List, Optional
 # -----------------------
 # Config
 # -----------------------
-MODEL_ID = os.getenv("MODEL_ID", "gemma-3n-E4B-it-Q4_K_M (GGUF)")
-GGUF_PATH = os.getenv("GGUF_PATH", "/workspace/libAi/models/gemma-3n-E4B-it-Q4_K_M.gguf")
+MODEL_ID = os.getenv("MODEL_ID", "Qwen3.5-9B-Q4_K_M")
 QUANT_MODE = os.getenv("QUANT_MODE", "Q4_K_M")
 LLAMA_SERVER_URL = os.getenv("LLAMA_SERVER_URL", "http://127.0.0.1:18001")
 
@@ -42,8 +41,7 @@ def load_model():
 
 def _format_tools_for_prompt(tools: Optional[List[Dict[str, Any]]]) -> str:
     """Render OpenAI-style tools as instructions for the model.
-    Gemma models don't have a native tool-call token format across all versions,
-    so we use a structured prompt contract the model can follow reliably.
+    Use the same structured JSON contract across model backends.
     """
     if not tools:
         return ""

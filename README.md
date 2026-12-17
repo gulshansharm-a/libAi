@@ -1,6 +1,6 @@
-# libAi — Gemma chat and Maya2 speech-to-speech
+# libAi — Qwen chat and Maya2 speech-to-speech
 
-This deployment uses **Gemma 3n E4B Q4_K_M**, **AI4Bharat IndicConformer 600M**, and **Maya2 Native Q8_0**. Chat can stream text over SSE. Speech requests upload one complete recording; the reply is synthesized and streamed as audio.
+This deployment uses **Qwen3.5-9B Q4_K_M**, **AI4Bharat IndicConformer 600M**, and **Maya2 Native Q8_0**. Chat can stream text over SSE. Speech requests upload one complete recording; the reply is synthesized and streamed as audio.
 
 - **[IMPLEMENTATION.md](IMPLEMENTATION.md):** Request parameters, browser integration, and function/tool calls for both APIs.
 - **[DOCS.md](DOCS.md):** Deployment reference, service logs, and GPU benchmarks.
@@ -23,7 +23,7 @@ Request access to [AI4Bharat's gated IndicConformer repository](https://huggingf
 python download_model.py
 ```
 
-The script downloads the [Gemma GGUF](https://huggingface.co/unsloth/gemma-3n-E4B-it-GGUF), the pinned IndicConformer model and assets, and both [Maya2 GGUF files](https://huggingface.co/Harsha001/Maya2-Native-GGUF). Keep `.env` and model weights local.
+The script downloads the [Qwen GGUF](https://huggingface.co/unsloth/Qwen3.5-9B-GGUF), the pinned IndicConformer model and assets, and both [Maya2 GGUF files](https://huggingface.co/Harsha001/Maya2-Native-GGUF). Keep `.env` and model weights local.
 
 ## Start the servers
 
@@ -35,8 +35,9 @@ Install the appropriate NVIDIA CUDA build of [`llama.cpp` b13432](https://github
 
 ```bash
 /path/to/llama.cpp/llama-server \
-  -m models/gemma-3n-E4B-it-Q4_K_M.gguf \
-  --host 127.0.0.1 --port 18001 --parallel 10 -c 32768 -ngl 99 --no-webui
+  -m models/Qwen3.5-9B-Q4_K_M.gguf \
+  --host 127.0.0.1 --port 18001 --parallel 10 -c 20480 -ngl 99 --no-webui \
+  --flash-attn on -b 512 -ub 256 --chat-template-kwargs '{"enable_thinking":false}'
 ```
 
 ### 2. Maya2 TTS backend
@@ -64,7 +65,7 @@ ROCmFPX/build/bin/llama-server \
 .venv/bin/python app.py
 ```
 
-Use one worker so IndicConformer is loaded once. ONNX inference uses the CPU; Gemma and Maya2 run in their dedicated GPU backends. Keep the backends private; route external clients through an authenticated proxy in front of the application.
+Use one worker so IndicConformer is loaded once. ONNX inference uses the CPU; Qwen and Maya2 run in their dedicated GPU backends. Keep the backends private; route external clients through an authenticated proxy in front of the application.
 
 ```bash
 curl -fsS http://127.0.0.1:18001/health
