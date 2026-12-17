@@ -147,7 +147,7 @@ def _try_parse_tool_calls(text: str) -> Optional[List[Dict[str, Any]]]:
         args = fn.get("arguments", "{}")
         if isinstance(args, str):
             try:
-                args = json.loads(args)
+                args = json.loads(args.strip() or "{}")
             except json.JSONDecodeError:
                 continue
         if args is None:
