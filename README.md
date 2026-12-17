@@ -1,126 +1,75 @@
-﻿# Gemma 4B (4-bit) local API
+# libAi — Gemma chat and Maya2 speech-to-speech
 
-Multi-user FastAPI server that loads a Gemma E4B model in **4-bit quantization** (bitsandbytes NF4) on GPU and exposes an OpenAI-style API with **function/tool calling** support.
+This deployment uses **Gemma 3n E4B Q4_K_M**, **AI4Bharat IndicConformer 600M**, and **Maya2 Native Q8_0**. Chat can stream text over SSE. Speech requests upload one complete recording; the reply is synthesized and streamed as audio.
 
-> Note: "Gemma 4 E4B" is not an official public model name. This project defaults to `google/gemma-3n-E4B-it` (Gemma 3n E4B). You can switch to another Gemma 4B variant (e.g. `google/gemma-3-4b-it`) via `MODEL_ID`.
+- **[IMPLEMENTATION.md](IMPLEMENTATION.md):** Request parameters, browser integration, and function/tool calls for both APIs.
+- **[DOCS.md](DOCS.md):** Deployment reference, service logs, and GPU benchmarks.
+- **`/demo`:** Browser example for streaming chat and playing speech as it arrives. **`/docs`:** OpenAPI UI.
 
-## What this includes
-- `app.py` — FastAPI server (`/v1/chat/completions`, `/v1/completions`, `/health`)
-- `model_engine.py` — model loading (4-bit), prompt building, tool-call parsing, concurrency guard
-- `download_model.py` — pre-download model to local `models/` folder
-- `.env.example` — config
+## Install the models and API
 
-## 1) Setup
+The tested environment is Linux, Python 3.12, and an NVIDIA RTX 3060 with 12 GiB VRAM. Reserve at least 15 GiB of disk for model files, dependencies, and build output. Use a CUDA toolkit compatible with your host driver if you build the backends. Run the following from the repository root:
 
-```powershell
-cd D:\libai
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
 pip install -r requirements.txt
-Copy-Item .env.example .env
+cp .env.example .env
 ```
 
-Edit `.env` as needed. If the model is gated on Hugging Face, set `HF_TOKEN`.
+Request access to [AI4Bharat's gated IndicConformer repository](https://huggingface.co/ai4bharat/indic-conformer-600m-multilingual). Set `HF_TOKEN` in your local `.env` or sign in with `hf auth login`, then run:
 
-## 2) Download the model (code provided; run manually)
-
-```powershell
-.\.venv\Scripts\Activate.ps1
+```bash
 python download_model.py
 ```
 
-This downloads to `models/<model-id>/` (or `MODEL_DIR` from `.env`).
+The script downloads the [Gemma GGUF](https://huggingface.co/unsloth/gemma-3n-E4B-it-GGUF), the pinned IndicConformer model and assets, and both [Maya2 GGUF files](https://huggingface.co/Harsha001/Maya2-Native-GGUF). Keep `.env` and model weights local.
 
-## 3) Run the API (uses GPU via `device_map=auto`)
+## Start the servers
 
-```powershell
-.\.venv\Scripts\Activate.ps1
-python app.py
-# or: uvicorn app:app --host 0.0.0.0 --port 8000 --workers 1
+Run each command in a separate terminal. For unattended operation, use three Supervisor programs with the repository as their working directory; configure restart on failure. Use absolute executable and model paths in Supervisor.
+
+### 1. Chat backend
+
+Install the appropriate NVIDIA CUDA build of [`llama.cpp` b13432](https://github.com/ggml-org/llama.cpp/releases/tag/b13432). Keep the shared libraries from the same release next to its executable. Start its `llama-server`:
+
+```bash
+/path/to/llama.cpp/llama-server \
+  -m models/gemma-3n-E4B-it-Q4_K_M.gguf \
+  --host 127.0.0.1 --port 18001 --parallel 10 -c 32768 -ngl 99 --no-webui
 ```
 
-**Important:** run with `--workers 1`. The model is loaded once per process; the server handles multiple users via an async concurrency semaphore (`MAX_CONCURRENCY`).
+### 2. Maya2 TTS backend
 
-## 4) Test
+Use [ROCmFPX](https://github.com/HV3002/ROCmFPX) for Maya2 architecture support. The deployed build uses the following revision; use your GPU's CUDA architecture (`86` for RTX 3060):
 
-Health:
-```powershell
-curl http://localhost:8000/health
+```bash
+git clone https://github.com/HV3002/ROCmFPX.git
+git -C ROCmFPX checkout 1901e9d5158d715d9162e34a8e07a258a09c888f
+cmake -S ROCmFPX -B ROCmFPX/build -DGGML_CUDA=ON \
+  -DCMAKE_CUDA_ARCHITECTURES=86 -DCMAKE_BUILD_TYPE=Release -DLLAMA_CURL=OFF
+cmake --build ROCmFPX/build --parallel 8 --target llama-server
 ```
 
-Simple prompt:
-```powershell
-curl http://localhost:8000/v1/completions -H "Content-Type: application/json" -d "{\"prompt\":\"Hello, who are you?\",\"max_tokens\":128}"
+```bash
+ROCmFPX/build/bin/llama-server \
+  -m models/maya2/Maya2-Native-Q8_0_ROCMFPX.gguf \
+  -mm models/maya2/mmproj-Maya2-Native-Q8_0.gguf \
+  --host 127.0.0.1 --port 18002 --parallel 4 -c 8192 -ngl 99 --no-webui
 ```
 
-## 5) Function / tool calling example
+### 3. FastAPI application
 
-The API accepts OpenAI-style `tools` (name, description, parameters schema). When the model decides to call a tool, the response returns `finish_reason: "tool_calls"` with `tool_calls[]`.
-
-```powershell
-curl http://localhost:8000/v1/chat/completions ^
-  -H "Content-Type: application/json" ^
-  -d '{
-    "model": "gemma-e4b",
-    "messages": [{"role":"user","content":"What is the weather in Paris?"}],
-    "tools": [
-      {
-        "type": "function",
-        "function": {
-          "name": "get_weather",
-          "description": "Get current weather for a city",
-          "parameters": {
-            "type": "object",
-            "properties": {
-              "city": {"type": "string", "description": "City name"},
-              "unit": {"type": "string", "enum": ["celsius","fahrenheit"]}
-            },
-            "required": ["city"]
-          }
-        }
-      }
-    ],
-    "tool_choice": "auto"
-  }'
+```bash
+.venv/bin/python app.py
 ```
 
-Example tool-call response (shape):
-```json
-{
-  "choices": [{
-    "finish_reason": "tool_calls",
-    "message": {
-      "role": "assistant",
-      "content": null,
-      "tool_calls": [{
-        "id": "call_xxx",
-        "type": "function",
-        "function": {"name": "get_weather", "arguments": "{\"city\":\"Paris\",\"unit\":\"celsius\"}"}
-      }]
-    }
-  }]
-}
+Use one worker so IndicConformer is loaded once. ONNX inference uses the CPU; Gemma and Maya2 run in their dedicated GPU backends. Keep the backends private; route external clients through an authenticated proxy in front of the application.
+
+```bash
+curl -fsS http://127.0.0.1:18001/health
+curl -fsS http://127.0.0.1:18002/health
+curl -fsS http://127.0.0.1:18000/v1/voice/status
 ```
 
-Then send the tool result back (OpenAI-style) to get the final answer:
-```json
-{
-  "messages": [
-    {"role":"user","content":"What is the weather in Paris?"},
-    {"role":"assistant","content":null,"tool_calls":[{"id":"call_xxx","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Paris\"}"}}]},
-    {"role":"tool","tool_call_id":"call_xxx","name":"get_weather","content":"{\"temp_c\":18,\"condition\":\"cloudy\"}"}
-  ],
-  "tools": [ ...same tools... ]
-}
-```
-
-## Multi-user notes
-- Single process, single loaded model (GPU memory efficient).
-- Concurrent requests are handled async; `MAX_CONCURRENCY` limits parallel in-flight generations to avoid GPU OOM.
-- For real production, put behind a reverse proxy (nginx) and add auth/rate-limiting.
-
-## Config knobs (`.env`)
-- `MODEL_ID` / `MODEL_DIR` — which model to load (local dir preferred if present)
-- `QUANT_MODE=4bit` — 4-bit NF4 quantization (set `8bit` or `none` to change)
-- `MAX_CONCURRENCY` — parallel generations allowed
-- `DEVICE_MAP=auto` — automatically places model on GPU
+Visit `http://127.0.0.1:18000/demo` to try both APIs. Maya2 runs four active requests at a time. Additional requests wait for a slot; streaming output does not guarantee playback-speed generation under load.

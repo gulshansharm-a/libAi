@@ -1,28 +1,25 @@
-﻿import os
-from huggingface_hub import snapshot_download
+"""Download the weights needed by the deployed text and voice APIs."""
+
+import os
+from pathlib import Path
+
 from dotenv import load_dotenv
-
-load_dotenv()
-
-# Default: Gemma 3n E4B (user-requested "Gemma 4 E4B" variant). Change via MODEL_ID env.
-MODEL_ID = os.getenv("MODEL_ID", "google/gemma-3n-E4B-it")
-LOCAL_DIR = os.getenv("MODEL_DIR", os.path.join("models", MODEL_ID.replace("/", "--")))
-HF_TOKEN = os.getenv("HF_TOKEN")  # required if model is gated
-
-
-def download_model():
-    os.makedirs(LOCAL_DIR, exist_ok=True)
-    print(f"Downloading {MODEL_ID} to {LOCAL_DIR} ...")
-    path = snapshot_download(
-        repo_id=MODEL_ID,
-        local_dir=LOCAL_DIR,
-        local_dir_use_symlinks=False,
-        token=HF_TOKEN,
-        resume_download=True,
-    )
-    print(f"Model downloaded to: {path}")
-    return path
+from huggingface_hub import hf_hub_download, snapshot_download
 
 
 if __name__ == "__main__":
-    download_model()
+    root = Path(__file__).resolve().parent
+    load_dotenv(root / ".env")
+    models = root / "models"
+    hf_hub_download(
+        "unsloth/gemma-3n-E4B-it-GGUF", "gemma-3n-E4B-it-Q4_K_M.gguf",
+        local_dir=models,
+    )
+    for name in ("Maya2-Native-Q8_0_ROCMFPX.gguf", "mmproj-Maya2-Native-Q8_0.gguf"):
+        hf_hub_download("Harsha001/Maya2-Native-GGUF", name, local_dir=models / "maya2")
+    snapshot_download(
+        "ai4bharat/indic-conformer-600m-multilingual",
+        revision="2a77d305038dfc502fd9464e7d028b90381976cb",
+        local_dir=os.getenv("STT_MODEL_DIR") or models / "indic-conformer-600m",
+        token=os.getenv("HF_TOKEN") or None,
+    )

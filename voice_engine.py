@@ -1,0 +1,234 @@
+"""Speech-to-speech engine: IndicConformer STT -> Gemma LLM -> Maya2 GGUF TTS.
+
+Designed for concurrent callers: STT runs in worker threads (ONNX Runtime CPU,
+bounded thread count), the LLM goes through model_engine's llama-server batching,
+and TTS streams from a llama-server with `--parallel 10` slots.
+"""
+
+import io
+import os
+import time
+import math
+import asyncio
+import importlib.util
+import threading
+from typing import AsyncIterator
+
+import numpy as np
+import soundfile as sf
+from scipy.signal import resample_poly
+from urllib.parse import quote
+
+
+# -----------------------
+# Config
+# -----------------------
+STT_MODEL_DIR = os.getenv("STT_MODEL_DIR", "/workspace/libAi/models/indic-conformer-600m")
+TTS_SERVER_URL = os.getenv("TTS_SERVER_URL", "http://127.0.0.1:18002")
+DEFAULT_LANG = os.getenv("VOICE_LANG", "hi")
+DEFAULT_VOICE = os.getenv("VOICE_NAME", "Ahana")
+TARGET_SR = 16000
+TTS_SR = int(os.getenv("TTS_SAMPLE_RATE", "24000"))
+STT_THREADS = int(os.getenv("STT_INTRA_THREADS", "4"))
+
+DEFAULT_SYSTEM = (
+    "You are a helpful voice assistant. Reply in the same language as the user, "
+    "in at most 2 short natural spoken sentences. Plain text only: no markdown, "
+    "no bullet points, no headings, no links, no citations."
+)
+
+_stt_model = None
+_stt_init_lock = threading.Lock()
+
+
+# -----------------------
+# Audio helpers
+# -----------------------
+def decode_audio(data: bytes) -> np.ndarray:
+    """Decode any soundfile-supported format to 16 kHz mono float32."""
+    audio, sr = sf.read(io.BytesIO(data), dtype="float32", always_2d=True)
+    audio = np.asarray(audio, dtype=np.float32).mean(axis=1)
+    if sr != TARGET_SR:
+        g = math.gcd(int(sr), TARGET_SR)
+        audio = resample_poly(audio, TARGET_SR // g, int(sr) // g).astype(np.float32)
+    return np.ascontiguousarray(audio)
+
+
+def _to_text(out) -> str:
+    """Normalize the various return shapes of IndicConformer into a string."""
+    if isinstance(out, str):
+        return out.strip()
+    if isinstance(out, (tuple, list)):
+        return _to_text(out[0]) if out else ""
+    if isinstance(out, dict):
+        for k in ("text", "transcript", "output", "ctc"):
+            if k in out:
+                return _to_text(out[k])
+    return str(out).strip()
+
+
+# -----------------------
+# STT (thread-safe, called via asyncio.to_thread)
+# -----------------------
+def _load_stt():
+    global _stt_model
+    if _stt_model is not None:
+        return _stt_model
+    with _stt_init_lock:
+        if _stt_model is not None:
+            return _stt_model
+        import torch
+        torch.set_num_threads(STT_THREADS)
+
+        # Load the remote-code module by path: avoids HF's dynamic module cache
+        # entirely and honours our CPU / thread-count patch in model_onnx.py.
+        import types
+        import onnxruntime as ort
+
+        path = os.path.join(STT_MODEL_DIR, "model_onnx.py")
+        spec = importlib.util.spec_from_file_location("libai_indic_model", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        # Force CPU + bounded threads for every ONNX session the model creates.
+        # (GPU EP is much slower for this graph and steals VRAM from LLM/TTS.)
+        original_session = ort.InferenceSession
+
+        def _cpu_session(onnx_path, **_kwargs):
+            opts = ort.SessionOptions()
+            opts.intra_op_num_threads = STT_THREADS
+            opts.inter_op_num_threads = 1
+            return original_session(
+                onnx_path, sess_options=opts, providers=["CPUExecutionProvider"]
+            )
+
+        mod.ort = types.SimpleNamespace(
+            InferenceSession=_cpu_session,
+            SessionOptions=ort.SessionOptions,
+            get_available_providers=ort.get_available_providers,
+        )
+        config = mod.IndicASRConfig(ts_folder=STT_MODEL_DIR)
+        model = mod.IndicASRModel(config)
+        if hasattr(model, "eval"):
+            model.eval()
+        _stt_model = model
+        print("[stt] IndicConformer-600M loaded on CPU", flush=True)
+        return _stt_model
+
+
+def transcribe_sync(data: bytes, lang: str = DEFAULT_LANG, decoder: str = "ctc") -> str:
+    import torch
+    model = _load_stt()
+    wav = decode_audio(data)
+    tensor = torch.from_numpy(wav).unsqueeze(0)
+    with torch.inference_mode():
+        out = model(tensor, lang, decoder)
+    return _to_text(out)
+
+
+def stt_ready() -> bool:
+    return _stt_model is not None
+
+
+def warmup_stt() -> float:
+    """Load + run one short utterance at startup so first request is not slow."""
+    import torch
+    t = time.perf_counter()
+    model = _load_stt()
+    with torch.inference_mode():
+        model(torch.zeros(1, 8000), DEFAULT_LANG, "ctc")
+    return round((time.perf_counter() - t) * 1000.0, 1)
+
+
+# -----------------------
+# LLM
+# -----------------------
+def clean_speech_text(text: str) -> str:
+    """Strip markdown/noise that should never be spoken aloud."""
+    lines = []
+    for line in text.strip().splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        if s.startswith(("*", "#", "- ", "•", "1.", "2.", "3.")):
+            continue
+        lines.append(s)
+    out = " ".join(lines)
+    out = out.replace("**", "").replace("__", "").replace("`", "")
+    return " ".join(out.split())[:500]
+
+
+# -----------------------
+# TTS streaming
+# -----------------------
+async def _pcm_to_pcm16(chunks: AsyncIterator[bytes]) -> AsyncIterator[bytes]:
+    """Convert streamed float32 LE samples into signed 16-bit LE samples."""
+    carry = b""
+    async for chunk in chunks:
+        buf = carry + chunk
+        n = (len(buf) // 4) * 4
+        carry = buf[n:]
+        if n:
+            samples = np.frombuffer(buf[:n], dtype="<f4")
+            pcm16 = np.clip(samples, -1.0, 1.0)
+            pcm16 = (pcm16 * 32767.0).astype("<i2")
+            yield pcm16.tobytes()
+
+
+async def tts_stream(
+    text: str,
+    lang: str = DEFAULT_LANG,
+    voice: str = DEFAULT_VOICE,
+    response_format: str = "pcm16",
+    max_frames: int = 512,
+) -> AsyncIterator[bytes]:
+    import aiohttp
+
+    # Maya2 prompt format: "{Voice}: text" selects a built-in voice.
+    if voice and not text.lstrip().startswith("{"):
+        text = f"{{{voice}}}: {text}"
+
+    # ROCmFPX llama-server emits float32 PCM ("pcm"); convert to pcm16 if asked.
+    server_format = "pcm" if response_format in ("pcm", "pcm16") else response_format
+    payload = {
+        "input": text,
+        "lang": lang,
+        "stream": True,
+        "response_format": server_format,
+        "n_predict": max_frames,
+    }
+    timeout = aiohttp.ClientTimeout(total=300, sock_connect=10)
+
+    async def _raw():
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.post(TTS_SERVER_URL + "/tts", json=payload) as resp:
+                if resp.status != 200:
+                    body = await resp.text()
+                    raise RuntimeError(f"TTS server error {resp.status}: {body[:500]}")
+                async for chunk in resp.content.iter_chunked(4096):
+                    if chunk:
+                        yield chunk
+
+    if response_format == "pcm16":
+        async for out in _pcm_to_pcm16(_raw()):
+            yield out
+    else:
+        async for chunk in _raw():
+            yield chunk
+
+
+def pcm16_to_wav(pcm: bytes, sample_rate: int = TTS_SR) -> bytes:
+    """Wrap raw s16le mono PCM in a WAV header (for the non-streaming helper)."""
+    import wave
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(sample_rate)
+        w.writeframes(pcm)
+    return buf.getvalue()
+
+
+def header_text(value: str, limit: int = 600) -> str:
+    """ASCII-safe HTTP header value for transcript / assistant text."""
+    return quote(value[:limit], safe="")
