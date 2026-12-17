@@ -1,25 +1,10 @@
-FROM pytorch/pytorch:2.7.1-cuda12.6-cudnn9-runtime
-
-ENV PYTHONUNBUFFERED=1 \
-     PYTHONDONTWRITEBYTECODE=1 \
-     HOST=0.0.0.0 \
-     PORT=8000 \
-     PORT_HEALTH=8000 \
-     MODEL_ID=google/gemma-3n-E4B-it \
-     QUANT_MODE=4bit \
-     MAX_CONCURRENCY=1 \
-     MAX_NEW_TOKENS=512 \
-     MAX_CONTEXT_TOKENS=4096 \
-     REQUIRE_CUDA=1 \
-     HF_HOME=/app/.cache/huggingface
-
-# Triton/bitsandbytes can JIT-compile CUDA launcher code at runtime.
-RUN apt-get update && apt-get install -y --no-install-recommends build-essential     && rm -rf /var/lib/apt/lists/*     && gcc --version
-ENV CC=/usr/bin/gcc CXX=/usr/bin/g++
-
+# Dedicated vLLM image; do not install the old Transformers/Torch pins on top.
+FROM vllm/vllm-openai:v0.32.0
 WORKDIR /app
-COPY requirements.txt .
-RUN python -m pip install --no-cache-dir -r requirements.txt && python -m pip check
-COPY app.py model_engine.py download_model.py ./
+ENV PYTHONUNBUFFERED=1 HOST=0.0.0.0 PORT=8000 PORT_HEALTH=8000 \
+    MODEL_ID=Qwen/Qwen3.5-4B MODEL_WEIGHTS=axteam/Qwen3.5-4B-AWQ-4bit \
+    QUANT_MODE=4bit MAX_CONCURRENCY=20 MAX_PENDING_REQUESTS=64 \
+    MAX_CONTEXT_TOKENS=4096 MAX_NEW_TOKENS=512 VLLM_GPU_MEMORY_UTILIZATION=0.88
+COPY app.py model_engine.py launch_vllm.py ./
 EXPOSE 8000
-CMD ["python", "app.py"]
+ENTRYPOINT ["python", "/app/launch_vllm.py"]
