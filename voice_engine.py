@@ -1,4 +1,4 @@
-"""Speech-to-speech audio and sentence streaming for IndicConformer and Maya2."""
+"""Speech-to-speech audio and sentence streaming for IndicConformer and TTS."""
 
 from contextlib import aclosing
 import io
@@ -12,6 +12,7 @@ import importlib.util
 import threading
 from typing import AsyncIterator
 
+import anyio
 import numpy as np
 import soundfile as sf
 from scipy.signal import resample_poly
@@ -23,13 +24,19 @@ from urllib.parse import quote
 # -----------------------
 STT_MODEL_DIR = os.getenv("STT_MODEL_DIR", "/workspace/libAi/models/indic-conformer-600m")
 TTS_SERVER_URL = os.getenv("TTS_SERVER_URL", "http://127.0.0.1:18002")
+TTS_MODEL_NAME = os.getenv("TTS_MODEL_NAME", "Mithi v2 Flash")
 DEFAULT_LANG = os.getenv("VOICE_LANG", "hi")
 DEFAULT_VOICE = os.getenv("VOICE_NAME", "Ahana")
 TARGET_SR = 16000
 TTS_SR = int(os.getenv("TTS_SAMPLE_RATE", "24000"))
 STT_THREADS = int(os.getenv("STT_INTRA_THREADS", "4"))
+STT_DEVICE = os.getenv("STT_DEVICE", "cpu").lower()
 SPEECH_TEXT_LIMIT = 500
-SENTENCE_END = re.compile(r"""(?:[।॥!?！？。]+|\.{2,}|[.](?=\s|["'”’)\]]+\s))["'”’)\]]*""")
+SENTENCE_END = re.compile(r"""(?:[।॥!?！？。]+|\.{2,}|[.](?=\s|["'”’»)\]]+\s))["'”’»)\]]*""")
+CLAUSE_END = re.compile(r"[,;:，、](?=\s)")
+SPEECH_PIECE_CHARS = 60
+FIRST_SPEECH_PIECE_CHARS = 42
+MIN_SPEECH_PIECE_CHARS = 16
 
 DEFAULT_SYSTEM = (
     "You are a helpful voice assistant. For spoken replies, use the same language as the user, "
@@ -80,6 +87,14 @@ def _load_stt():
         import torch
         torch.set_num_threads(STT_THREADS)
 
+        if STT_DEVICE == "cuda":
+            from indic_cuda import IndicCuda
+            _stt_model = IndicCuda(STT_MODEL_DIR)
+            print("[stt] IndicConformer-600M CTC loaded on CUDA", flush=True)
+            return _stt_model
+        if STT_DEVICE != "cpu":
+            raise ValueError("STT_DEVICE must be cpu or cuda")
+
         # Load the remote-code module by path: avoids HF's dynamic module cache
         # entirely and honours our CPU / thread-count patch in model_onnx.py.
         import types
@@ -90,8 +105,7 @@ def _load_stt():
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
 
-        # Force CPU + bounded threads for every ONNX session the model creates.
-        # (GPU EP is much slower for this graph and steals VRAM from LLM/TTS.)
+        # Keep the CPU mode available on hosts without CUDA.
         original_session = ort.InferenceSession
 
         def _cpu_session(onnx_path, **_kwargs):
@@ -136,7 +150,7 @@ def warmup_stt() -> float:
     t = time.perf_counter()
     model = _load_stt()
     with torch.inference_mode():
-        model(torch.zeros(1, 8000), DEFAULT_LANG, "ctc")
+        model(torch.zeros(1, 38400), DEFAULT_LANG, "ctc")
     return round((time.perf_counter() - t) * 1000.0, 1)
 
 
@@ -155,26 +169,47 @@ def clean_speech_text(text: str) -> str:
         lines.append(s)
     out = " ".join(lines)
     out = out.replace("**", "").replace("__", "").replace("`", "")
-    return " ".join(out.split())[:SPEECH_TEXT_LIMIT]
+    text = " ".join(out.split())[:SPEECH_TEXT_LIMIT]
+    return text if any(char.isalnum() for char in text) else ""
+
+
+def _speech_boundary(text: str, limit: int):
+    # A piece like "हाँ।" ends before Mithi can render the next one. Keep
+    # short interjections with the following phrase unless the turn is done.
+    sentence = next(
+        (match for match in SENTENCE_END.finditer(text) if match.end() >= MIN_SPEECH_PIECE_CHARS),
+        None,
+    )
+    if sentence and sentence.end() <= limit:
+        return sentence.end()
+    if len(text) > limit:
+        clause = next(CLAUSE_END.finditer(text, 24, limit), None)
+        if clause:
+            return clause.end()
+        space = text.rfind(" ", 24, limit + 1)
+        if space != -1:
+            return space
+    return sentence.end() if sentence else None
 
 
 async def speech_sentences(chunks) -> AsyncIterator[tuple[str, float]]:
-    """Turn Qwen text deltas into ordered, speakable sentences."""
+    """Turn Qwen deltas into sentences or shorter phrases for long lines."""
     pending = ""
     remaining = SPEECH_TEXT_LIMIT
+    limit = FIRST_SPEECH_PIECE_CHARS
     first_token_ms = 0.0
     async with aclosing(chunks):
         async for chunk in chunks:
             if chunk.get("done"):
                 break
             first_token_ms = chunk["first_token_ms"]
-            pending += chunk["content"]
-            while boundary := SENTENCE_END.search(pending):
-                end = boundary.end()
+            pending = (pending + chunk["content"]).lstrip()
+            while end := _speech_boundary(pending, limit):
                 sentence = clean_speech_text(pending[:end])[:remaining]
-                pending = pending[end:]
+                pending = pending[end:].lstrip()
                 if sentence:
                     yield sentence, first_token_ms
+                    limit = SPEECH_PIECE_CHARS
                     remaining -= len(sentence) + 1
                     if remaining <= 0:
                         return
@@ -209,11 +244,11 @@ async def tts_stream(
 ) -> AsyncIterator[bytes]:
     import aiohttp
 
-    # Maya2 prompt format: "{Voice}: text" selects a built-in voice.
+    # Both local TTS backends accept "{Voice}: text" for a built-in voice.
     if voice and not text.lstrip().startswith("{"):
         text = f"{{{voice}}}: {text}"
 
-    # ROCmFPX llama-server emits float32 PCM ("pcm"); convert to pcm16 if asked.
+    # The backend emits float32 PCM ("pcm"); convert to pcm16 if asked.
     server_format = "pcm" if response_format in ("pcm", "pcm16") else response_format
     payload = {
         "input": text,
@@ -240,27 +275,61 @@ async def tts_stream(
             yield chunk
 
 
-async def stream_sentence_audio(first, sentences, lang, voice, response_format):
-    """Emit one continuous audio stream while Qwen generates subsequent text."""
+async def stream_sentence_audio(first, sentences, lang, voice, response_format, spoken_parts=None):
+    """Synthesize up to two pieces ahead and deliver their audio in order."""
     pcm_format = "pcm16" if response_format == "wav" else response_format
     wav_header_pending = response_format == "wav"
-    sentence = first
-    async with aclosing(sentences):
-        while sentence is not None:
-            text, _ = sentence
-            async with aclosing(tts_stream(text, lang, voice, pcm_format)) as audio:
-                async for chunk in audio:
-                    if wav_header_pending:
-                        # Streaming WAV has an unknown length. Write one header for
-                        # the whole reply, rather than one header per sentence.
-                        yield struct.pack(
-                            "<4sI4s4sIHHIIHH4sI",
-                            b"RIFF", 0xFFFFFFFF, b"WAVE", b"fmt ", 16,
-                            1, 1, TTS_SR, TTS_SR * 2, 2, 16, b"data", 0xFFFFFFFF,
-                        )
-                        wav_header_pending = False
-                    yield chunk
-            sentence = await anext(sentences, None)
+    slots = asyncio.Semaphore(2)
+    pending = asyncio.Queue()
+    active = set()
+
+    async def synthesize(text):
+        async with aclosing(tts_stream(text, lang, voice, pcm_format)) as audio:
+            return b"".join([chunk async for chunk in audio])
+
+    async def prepare():
+        try:
+            sentence = first
+            async with aclosing(sentences):
+                while sentence is not None:
+                    await slots.acquire()
+                    text = sentence[0]
+                    task = asyncio.create_task(synthesize(text))
+                    active.add(task)
+                    pending.put_nowait((text, task))
+                    sentence = await anext(sentences, None)
+        finally:
+            pending.put_nowait(None)
+
+    producer = asyncio.create_task(prepare())
+    try:
+        while (item := await pending.get()) is not None:
+            text, task = item
+            audio = await task
+            if wav_header_pending and audio:
+                yield streaming_wav_header(TTS_SR)
+                wav_header_pending = False
+            if audio:
+                if spoken_parts is not None:
+                    spoken_parts.append(text)
+                yield audio
+            active.remove(task)
+            slots.release()
+        await producer
+    finally:
+        with anyio.CancelScope(shield=True):
+            producer.cancel()
+            for task in active:
+                task.cancel()
+            await asyncio.gather(producer, *active, return_exceptions=True)
+
+
+def streaming_wav_header(sample_rate: int) -> bytes:
+    return struct.pack(
+        "<4sI4s4sIHHIIHH4sI",
+        b"RIFF", 0xFFFFFFFF, b"WAVE", b"fmt ", 16,
+        1, 1, sample_rate, sample_rate * 2, 2, 16, b"data", 0xFFFFFFFF,
+    )
 
 
 def pcm16_to_wav(pcm: bytes, sample_rate: int = TTS_SR) -> bytes:

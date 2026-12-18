@@ -1,6 +1,6 @@
-# libAi — Qwen chat and Maya2 speech-to-speech
+# libAi — Qwen chat and Mithi speech-to-speech
 
-This deployment uses **Qwen3.5-9B Q4_K_M**, **AI4Bharat IndicConformer 600M**, and **Maya2 Native Q8_0**. Chat can stream text over SSE. Speech accepts a complete recording over HTTP or live audio chunks over a WebSocket, then streams the spoken reply sentence by sentence.
+This deployment uses **Qwen3.5-9B Q4_K_M**, **AI4Bharat IndicConformer 600M**, and **Mithi v2 Flash**. Chat can stream text over SSE. Speech accepts a complete recording over HTTP or live audio chunks over a WebSocket, then streams the spoken reply sentence by sentence.
 
 - **[IMPLEMENTATION.md](IMPLEMENTATION.md):** Request parameters, browser integration, and function/tool calls for both APIs.
 - **[DOCS.md](DOCS.md):** Deployment reference, service logs, and GPU benchmarks.
@@ -14,6 +14,7 @@ The tested environment is Linux, Python 3.12, and an NVIDIA RTX 3060 with 12 GiB
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
+python -m spacy download en_core_web_sm
 cp .env.example .env
 ```
 
@@ -23,7 +24,7 @@ Request access to [AI4Bharat's gated IndicConformer repository](https://huggingf
 python download_model.py
 ```
 
-The script downloads the [Qwen GGUF](https://huggingface.co/unsloth/Qwen3.5-9B-GGUF), the pinned IndicConformer model and assets, and both [Maya2 GGUF files](https://huggingface.co/Harsha001/Maya2-Native-GGUF). Keep `.env` and model weights local.
+The script downloads the [Qwen GGUF](https://huggingface.co/unsloth/Qwen3.5-9B-GGUF), the pinned IndicConformer model and assets, and the pinned [Mithi v2 Flash weights and runner](https://huggingface.co/Oomni/mithi-v2-flash). The TTS service loads and warms Mithi at startup. Keep `.env` and model weights local.
 
 ## Start the servers
 
@@ -36,28 +37,19 @@ Install the appropriate NVIDIA CUDA build of [`llama.cpp` b13432](https://github
 ```bash
 /path/to/llama.cpp/llama-server \
   -m models/Qwen3.5-9B-Q4_K_M.gguf \
-  --host 127.0.0.1 --port 18001 --parallel 10 -c 20480 -ngl 99 --no-webui \
-  --flash-attn on -b 512 -ub 256 --chat-template-kwargs '{"enable_thinking":false}'
+  --host 127.0.0.1 --port 18001 --parallel 10 -c 30720 -ngl 99 --no-webui \
+  --flash-attn on --cache-type-k q8_0 --cache-type-v q8_0 -b 512 -ub 256 \
+  --chat-template-kwargs '{"enable_thinking":false}'
 ```
 
-### 2. Maya2 TTS backend
-
-Use [ROCmFPX](https://github.com/HV3002/ROCmFPX) for Maya2 architecture support. The deployed build uses the following revision; use your GPU's CUDA architecture (`86` for RTX 3060):
+### 2. Mithi TTS backend
 
 ```bash
-git clone https://github.com/HV3002/ROCmFPX.git
-git -C ROCmFPX checkout 1901e9d5158d715d9162e34a8e07a258a09c888f
-cmake -S ROCmFPX -B ROCmFPX/build -DGGML_CUDA=ON \
-  -DCMAKE_CUDA_ARCHITECTURES=86 -DCMAKE_BUILD_TYPE=Release -DLLAMA_CURL=OFF
-cmake --build ROCmFPX/build --parallel 8 --target llama-server
+MITHI_DEVICE=cuda .venv/bin/python -m uvicorn mithi_server:app \
+  --host 127.0.0.1 --port 18002 --workers 4
 ```
 
-```bash
-ROCmFPX/build/bin/llama-server \
-  -m models/maya2/Maya2-Native-Q8_0_ROCMFPX.gguf \
-  -mm models/maya2/mmproj-Maya2-Native-Q8_0.gguf \
-  --host 127.0.0.1 --port 18002 --parallel 4 -c 8192 -ngl 99 --no-webui
-```
+Each TTS worker keeps one model copy and synthesizes one piece at a time. Use `--workers 1` if VRAM is limited. `MITHI_MODEL_DIR` can override the weights directory and `MITHI_DEVICE=cpu` selects CPU inference.
 
 ### 3. FastAPI application
 
@@ -65,7 +57,7 @@ ROCmFPX/build/bin/llama-server \
 .venv/bin/python app.py
 ```
 
-Use one worker so IndicConformer is loaded once. ONNX inference uses the CPU; Qwen and Maya2 run in their dedicated GPU backends. Keep the backends private; route external clients through an authenticated proxy in front of the application.
+Use one app worker so IndicConformer is loaded once. Qwen and Mithi run in dedicated GPU backends. For GPU STT, use a CUDA-enabled ONNX Runtime build instead of the CPU package (the tested instance uses `onnxruntime-gpu==1.19.2` with CUDA 12 and cuDNN 9 libraries) and set `STT_DEVICE=cuda` in `.env`. The app uses the original IndicConformer CTC weights and keeps GPU inputs and outputs on device between stages. Keep the backends private; route external clients through an authenticated proxy in front of the application.
 
 ```bash
 curl -fsS http://127.0.0.1:18001/health
@@ -73,4 +65,4 @@ curl -fsS http://127.0.0.1:18002/health
 curl -fsS http://127.0.0.1:18000/v1/voice/status
 ```
 
-Visit `http://127.0.0.1:18000/demo` to try both APIs. Maya2 runs four active requests at a time. Additional requests wait for a slot; streaming output does not guarantee playback-speed generation under load.
+Visit `http://127.0.0.1:18000/demo` to try both APIs. A busy TTS worker queues incoming pieces. Audio from each Mithi piece is sent when that piece finishes, while later sentences can still be generated.

@@ -15,8 +15,12 @@ if __name__ == "__main__":
         "unsloth/Qwen3.5-9B-GGUF", "Qwen3.5-9B-Q4_K_M.gguf",
         local_dir=models,
     )
-    for name in ("Maya2-Native-Q8_0_ROCMFPX.gguf", "mmproj-Maya2-Native-Q8_0.gguf"):
-        hf_hub_download("Harsha001/Maya2-Native-GGUF", name, local_dir=models / "maya2")
+    snapshot_download(
+        "Oomni/mithi-v2-flash",
+        revision="1fc0dd68496a2483508ec764d310146c41ff90be",
+        local_dir=models / "mithi-v2-flash",
+        allow_patterns=["run.py", "config.json", "*.safetensors", "indic_encoder/*", "LICENSE", "README.md"],
+    )
     snapshot_download(
         "ai4bharat/indic-conformer-600m-multilingual",
         revision="2a77d305038dfc502fd9464e7d028b90381976cb",

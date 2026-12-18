@@ -15,7 +15,7 @@ Chat accepts `messages`, a `prompt`, or both. `prompt` adds a user turn after th
 
 | Fields | Use |
 |---|---|
-| `max_tokens` | Output token cap: chat 1–4096 (default 512); speech 1–512 (default 96) |
+| `max_tokens` | Output token cap: chat 1–4096 (default 512); speech 1–512 (default 96) on turns with tools disabled |
 | `temperature`, `top_p`, `top_k`, `min_p`, `typical_p` | Sampling controls; temperature and top-p default to 0.7 and 0.9; temperature 0 selects greedy generation |
 | `seed`, `stop`, `logit_bias` | Seed (`-1` for random), stop string/list, token ID → logit adjustment |
 | `repeat_penalty`, `repeat_last_n`, `presence_penalty`, `frequency_penalty` | Repetition and frequency controls |
@@ -46,9 +46,11 @@ curl -fsSN http://127.0.0.1:18000/v1/speech-to-speech \
 
 For JSON instead, `POST /v1/speech-to-speech/json` with `{"audio_b64":"<complete file as base64>","lang":"hi","temperature":0.3,"max_tokens":64}`.
 
-Default output is signed 16-bit little-endian mono PCM, 24 kHz. Once STT completes, Qwen streams its text to the application, which starts Maya2 on the first complete sentence while Qwen can continue generating. Later sentences are synthesized in order in the same response. WAV also uses a single header for the entire stream.
+Default output is signed 16-bit little-endian mono PCM, 24 kHz. Once STT completes, Qwen streams text to the application, which starts Mithi on the first speakable sentence or phrase. Long sentences are split at clauses or word boundaries, and very short openers are grouped with the next phrase so playback does not run out before the next audio arrives. Up to two pieces are synthesized ahead, then delivered in order in the same response. WAV uses a single header for the entire stream.
 
-A browser can read `response.body`, preserve partial samples between reads, and queue decoded buffers in an `AudioContext`. Check the response `Content-Type` first: a tool request returns JSON, not audio. `X-Transcript` and `X-Assistant-Text` on audio responses are percent-encoded. When `X-Assistant-Text-Partial` is `true`, `X-Assistant-Text` contains the first sentence and `X-Llm-Ms` measures time to that sentence. Open [`/demo`](http://127.0.0.1:18000/demo) to use the complete [browser implementation](web/index.html). It streams PCM playback, displays tool calls, and supports cancellation.
+Mithi supports `hi`, `en`, `bn`, `gu`, `kn`, `ml`, `mr`, `or`, `pa`, `ta`, and `te`. Voices are Ahana (default), Satvik, Anirban, Nakul, Vasant, Siddhant, Charvi, Vaidehi, Malini, and Jahnavi; voice names are case-insensitive.
+
+A browser can read `response.body`, preserve partial samples between reads, and queue decoded buffers in an `AudioContext`. Schedule buffers on one playback timeline; leave a small initial buffer (the demo uses 200 ms). Check the response `Content-Type` first: a tool request returns JSON, not audio. `X-Transcript` and `X-Assistant-Text` on audio responses are percent-encoded. When `X-Assistant-Text-Partial` is `true`, `X-Assistant-Text` contains the first spoken segment and `X-Llm-Ms` measures time to that segment. Open [`/demo`](http://127.0.0.1:18000/demo) to use the complete [browser implementation](web/index.html). It streams PCM playback, displays tool calls, and supports cancellation.
 
 ## Live audio input over WebSocket
 
@@ -57,8 +59,8 @@ Connect to `ws://127.0.0.1:18000/v1/speech-to-speech/live`. For the external por
 1. Send `{"type":"start","options":{"lang":"hi","voice":"Ahana","temperature":0.4,"max_tokens":96}}`. `options` uses the same fields as the voice JSON API, excluding `audio_b64`. Wait for `ready`.
 2. Send **raw signed 16-bit little-endian PCM, 16 kHz mono**, as binary messages. Strip any WAV headers and resample first if needed. Use 20–100 ms of audio per message (640–3,200 bytes). The server accepts up to 30 seconds per connection.
 3. Read `partial_transcript` text events while sending. IndicConformer re-decodes the accumulated audio as new audio arrives, approximately once per additional second of audio when the previous pass has finished. Each partial replaces the previous partial.
-4. Send `{"type":"stop"}` when recording ends. If no chunks arrive for 1.5 seconds after audio begins, the server also ends the turn. Silent chunks still count as input; this is transport inactivity, not voice activity detection.
-5. Read `final_transcript`, then `audio_start` (output format, sample rate, first assistant sentence and timing), then binary audio chunks and `done`. If Qwen requests a function, the server sends `tool_calls` and waits for results on **the same socket** before continuing. On failure the server sends `error`. One connection handles one recording and its tool-call rounds.
+4. Send `{"type":"stop"}` when recording ends for the fastest response. If no chunks arrive for 1.5 s after audio begins, the server also ends the turn. Set `idle_timeout_ms` in the `start` message to override that limit (300–5000 ms). Silent chunks still count as input; this is transport inactivity, not voice activity detection.
+5. Read `final_transcript`, then `audio_start` (output format, sample rate, first spoken segment and timing), then binary audio and `done`. Silence or an empty recording produces `no_speech` and `done` with `reason: "no_speech"`; open a new turn when the user tries again. For PCM output, each binary message is one complete synthesized speech segment. If Qwen requests a function, the server sends `tool_calls` and waits for results on **the same socket** before continuing. On failure the server sends `error`. One connection handles one recording and its tool-call rounds.
 
 ### Browser UI integration
 
@@ -112,6 +114,12 @@ function openLiveSpeech({ onEvent, onAudio, options = {} }) {
 ```
 
 Start forwarding worklet batches on `ready`; flush the last batch before calling `stop()`. Replace the on-screen text for each `partial_transcript` and commit the text on `final_transcript`. Open or resume an `AudioContext` from a user gesture. On `audio_start`, use the event's output `sample_rate` (usually 24 kHz); decode little-endian PCM16, preserve any leftover byte between frames, and queue buffers in order. The [demo's HTTP PCM player](web/index.html) shows the same buffer-scheduling logic. `stop()` ends input only; keep the socket open until the streamed reply reaches `done`.
+
+`audio_start` is metadata. Play the first binary message as soon as it arrives, using one playback timeline for the rest. Do not wait for `done` or a fixed-length batch, and do not pass raw PCM to `decodeAudioData()`. Set `audio_frame_bytes` in `start` to split each synthesized segment into smaller binary messages (4,096–65,536 bytes, aligned to samples); omit it to receive whole segments. `done.assistant_text` contains the full synthesized reply. `done` also includes `turn_id`, `first_audio_ms` (from end of input), `last_input_to_audio_ms` (including any idle wait), `final_stt_ms`, `llm_ms`, `first_tts_ms`, `tool_wait_ms`, `context_wait_ms`, `audio_frames`, and `max_audio_gap_ms`. These are server-side timings; if the UI pauses, compare them with binary-message arrival and playback times in the browser.
+
+A relay that retrieves book excerpts after recognition can set `context_from_client: true` in `start` and reply to a nonempty `final_transcript` with `{"type":"context","content":"..."}` (up to 4,400 characters). The server waits up to four seconds. An empty `content` completes the exchange without excerpts. For turns with tools registered in `start`, `search_with_tools: true` enables their configured tool choice (`none` becomes `auto`); otherwise tools remain disabled. For upload-only recognition, `POST /v1/audio/transcriptions` takes multipart `file` and `language` fields and returns `text` and `stt_ms`.
+
+For an HTTP fallback, `/v1/speech-to-speech` accepts `stream_events=true` as a multipart field. The response is newline-delimited JSON with `audio_start`, `audio` (base64 audio in `data`), and `done` (full `assistant_text`). In this mode, a relay that has already called `/v1/audio/transcriptions` can pass `recognized_text` in place of the audio upload. The default HTTP response remains streamed audio with metadata headers.
 
 Here is a client that paces a 16 kHz mono PCM16 WAV as live input and saves the streamed reply:
 
@@ -176,7 +184,7 @@ Send the same tool definition to chat or speech:
 }
 ```
 
-`auto` lets the model decide; `none` disables tool calls; `required` requests a call; `{"type":"function","function":{"name":"get_weather"}}` requests one named function. Required/named calls can fail if the model does not return a valid call. In JSON mode that is HTTP 502; for an SSE request an error event is emitted.
+`auto` lets the model decide; `none` disables tool calls; `required` requires a call; `{"type":"function","function":{"name":"get_weather"}}` requires one named function. The API forwards these settings to Qwen's native function-calling interface. Speech tool turns use a separate server budget so a small client `max_tokens` cannot truncate the tool call and a runaway call cannot fill the context window. The server retries an incomplete call once and does not forward partial arguments. If older voice history exceeds the context window, the server retries with the current user turn and its tool results; large tool results may be shortened with an explicit marker. For chat, tool arguments count toward `max_tokens`.
 
 1. **Chat JSON:** Read `choices[0].message.tool_calls`. **Chat SSE:** Read `choices[0].delta.tool_calls` and `finish_reason: "tool_calls"`. Tool-enabled chat buffers this model turn to distinguish tool JSON from text; plain chat streams generation incrementally.
 2. **Speech:** A tool turn returns `application/json` with `finish_reason`, `transcript`, `message.tool_calls`, and `usage`. With tools enabled, libAi waits for Qwen's full reply before deciding whether to stream audio or return a call. Use `tool_choice: "none"` on the follow-up to enable sentence streaming.
@@ -187,7 +195,7 @@ Send the same tool definition to chat or speech:
 
 Put the same chat-style `tools` and `tool_choice` fields inside `start.options` (or at the top level of the `start` message). The `tool_calls` event exposes `choices[0].message.tool_calls`, just like chat JSON. It also retains the existing `message.tool_calls` field.
 
-Run registered functions in your application and send one matching result for each requested ID, in any order, within 60 seconds:
+Run registered functions in your application and send one matching result for each requested ID, in any order, within 15 seconds:
 
 ```json
 {
@@ -198,4 +206,4 @@ Run registered functions in your application and send one matching result for ea
 }
 ```
 
-You can send `type: "tool_result"` instead of `role: "tool"`. Omit the follow-up `tool_choice` to let Qwen call another tool; send `"none"` when you want the final answer spoken sentence by sentence. The server keeps the transcript and tool history for this connection. Do not resend audio. Treat `done` as the end of the turn, not `tool_calls`.
+You can send `type: "tool_result"` instead of `role: "tool"`; `call_id` is an alias for `tool_call_id`, and `result` or `output` are aliases for `content`. If the payload is malformed or its ID does not match, the server sends `tool_result_rejected` and keeps waiting for the corrected result. Late microphone frames and duplicate stop messages do not interrupt tool execution. Omit the follow-up `tool_choice` to let Qwen call another tool; send `"none"` when you want the final answer spoken sentence by sentence. The server keeps the transcript and tool history for this connection. Treat `done` as the end of the turn, not `tool_calls`.

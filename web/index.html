@@ -92,7 +92,7 @@
     if (!contentType?.startsWith("audio/pcm")) throw new Error("Expected PCM16 audio.");
     const spokenText = decodeURIComponent(response.headers.get("X-Assistant-Text") ?? "");
     const isPartial = response.headers.get("X-Assistant-Text-Partial") === "true";
-    output.textContent = isPartial ? `First sentence: ${spokenText}` : spokenText;
+    output.textContent = isPartial ? `First spoken segment: ${spokenText}` : spokenText;
     const rate = Number(response.headers.get("X-Audio-Sample-Rate") ?? 24000);
     let playAt = 0;
     let pending = new Uint8Array();
@@ -105,7 +105,7 @@
       const source = context.createBufferSource();
       source.buffer = buffer;
       source.connect(context.destination);
-      if (playAt <= context.currentTime) playAt = context.currentTime + 0.12;
+      if (playAt <= context.currentTime) playAt = context.currentTime + 0.2;
       source.start(playAt);
       playAt += buffer.duration;
     }
