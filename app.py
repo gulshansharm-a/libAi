@@ -2,7 +2,7 @@ import os
 import asyncio
 import json
 import logging
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, aclosing
 import uuid
 import time
 from typing import Any, Dict, List, Optional, Union, Literal
@@ -47,8 +47,8 @@ def _require_ready():
 
 
 app = FastAPI(
-    title="Gemma 4B Inference API",
-    description="Multi-user API for Gemma E4B (4-bit quantized) with function/tool calling support.",
+    title="libAi Inference API",
+    description="Multi-user Qwen3.5 inference API.",
     version="1.0.0",
     lifespan=lifespan,
 )
@@ -291,7 +291,7 @@ async def ws_chat(websocket: WebSocket):
       {"type":"tool_calls","tool_calls":[...]}   (when model requests tool/function call)
       {"type":"done","finish_reason":"stop|tool_calls","usage":{...}}
       {"type":"error","detail":"..."}
-    Supports multiple concurrent users (each connection independent; GPU access serialized safely).
+    Supports multiple concurrent users (each connection independent; vLLM continuously batches requests).
     """
     await websocket.accept()
     config = {
@@ -379,19 +379,20 @@ async def ws_chat(websocket: WebSocket):
                     # Live streaming mode: emit tokens as they are generated.
                     chunks: List[str] = []
                     first_delta_ms = None
-                    async for chunk in generate_stream(
+                    async with aclosing(generate_stream(
                         messages=messages,
                         tools=None,
                         max_new_tokens=max_tokens,
                         temperature=temperature,
                         top_p=top_p,
-                    ):
-                        chunks.append(chunk)
-                        event = {"type": "delta", "content": chunk}
-                        if first_delta_ms is None:
-                            first_delta_ms = round((time.perf_counter() - turn_started) * 1000, 2)
-                            event["first_delta_ms"] = first_delta_ms
-                        await websocket.send_json(event)
+                    )) as stream:
+                        async for chunk in stream:
+                            chunks.append(chunk)
+                            event = {"type": "delta", "content": chunk}
+                            if first_delta_ms is None:
+                                first_delta_ms = round((time.perf_counter() - turn_started) * 1000, 2)
+                                event["first_delta_ms"] = first_delta_ms
+                            await websocket.send_json(event)
                     full_text = "".join(chunks)
                     # Best-effort usage estimate (streaming path doesn't return token counts)
                     usage = {"prompt_tokens": None, "completion_tokens": None, "total_tokens": None}
@@ -514,3 +515,4 @@ if __name__ == "__main__":
         port=int(os.getenv("PORT", "8000")),
         workers=1,  # IMPORTANT: keep 1 worker so model is loaded once and semaphore works
     )
+
