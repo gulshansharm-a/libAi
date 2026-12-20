@@ -98,9 +98,12 @@ so the demo still works with known ids.
 - On load: `fetch('/api/ai/settings?ai_id=...')`, show title/status.
 - Text chat: search is called before generation; excerpts are appended to the user turn
   and `systemPrompt`/`settings.prompt` is passed as the system message.
-- Voice: the same system prompt is sent with the WS `start` message. After
-  `final_transcript`, the UI calls search and sends the excerpts as a `context` message
-  before the server's 4s context window closes.
+- Voice: the same system prompt is sent with the WS `start` message. The server adds a
+  **voice-only** style instruction: modern spoken Hindi in Devanagari, natural
+  Gen-Z/professional tone, light mixing of English words, no markdown, and spoken-style
+  citations. Text chat does not receive this instruction.
+- After `final_transcript`, the UI calls search and sends the excerpts as a `context`
+  message before the server's 4s context window closes.
 - Small talk and identity questions (for example "tum kon ho?") skip book search.
 - If search returns `count=0`, the context says `No matching excerpt was provided.`
   The system prompt then decides: with `outsideKnowledge=none` the model must reply

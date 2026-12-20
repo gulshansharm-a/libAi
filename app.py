@@ -32,6 +32,14 @@ from model_engine import generate, generate_stream, load_model, ModelContextErro
 
 logger = logging.getLogger("uvicorn.error")
 VOICE_TOOL_BUDGET = 256
+VOICE_STYLE_PROMPT = (
+    "Voice reply style: Reply in modern spoken Hindi written in Devanagari script. "
+    "Use a natural, contemporary Gen-Z/professional tone with a light mix of common "
+    "English words where it sounds natural. Do not use old-fashioned or overly formal "
+    "Hindi. This reply will be spoken aloud, so use plain conversational sentences, "
+    "no markdown and no bracketed citations; if you reference the book, say it "
+    "conversationally (for example, 'jemh103, page 5 ke hisaab se')."
+)
 
 # Only skip optional book retrieval when the entire turn is a greeting.
 GREETING = re.compile(
@@ -660,7 +668,13 @@ def _speech_messages(transcript: str, options: SpeechOptions):
         prompt = transcript
         if options.system is None and not options.messages and not options.selected_tools():
             prompt += "\n\nAnswer in at most 2 short sentences, plain text only, no markdown, no lists, no citations."
-    return conversation_messages(options, prompt, DEFAULT_SYSTEM)
+    messages = conversation_messages(options, prompt, DEFAULT_SYSTEM)
+    # Voice-only style instruction: text chat is deliberately left untouched.
+    if messages and messages[0]["role"] == "system":
+        messages[0]["content"] = f'{messages[0].get("content", "")}\n\n{VOICE_STYLE_PROMPT}'.strip()
+    else:
+        messages.insert(0, {"role": "system", "content": VOICE_STYLE_PROMPT})
+    return messages
 
 
 async def _speech_from_transcript(transcript: str, stt_ms: float, options: SpeechOptions, *, messages=None, spoken_parts=None, search_only=False):
