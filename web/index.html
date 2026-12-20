@@ -1,77 +1,488 @@
 <!doctype html>
 <html lang="en">
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>libAi chat demo</title>
-<style>
-  body { font: 1rem system-ui; max-width: 48rem; margin: 2rem auto; padding: 0 1rem; }
-  label { display: block; margin: .7rem 0; }
-  textarea { width: 100%; }
-  pre { white-space: pre-wrap; }
-</style>
-<h1>libAi chat demo</h1>
-<label>Bearer token (optional if already signed in) <input id="token" type="password"></label>
-<label>Common request options (JSON)
-  <textarea id="options" rows="5">{"temperature": 0.4, "max_tokens": 256, "top_p": 0.9}</textarea>
-</label>
-<label>Prompt <textarea id="prompt" rows="4">Explain how a rainbow forms.</textarea></label>
-<button id="chat">Stream chat</button>
-<button id="stop">Stop</button>
-<pre id="output" aria-live="polite"></pre>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>libAi Voice + Chat</title>
+  <style>
+    :root { --bg:#f6f7fb; --card:#fff; --line:#d9deea; --text:#182033; --muted:#667085; --accent:#1f6feb; --accent2:#0f766e; --danger:#b42318; }
+    * { box-sizing: border-box; }
+    body { margin:0; font:15px/1.45 system-ui, -apple-system, Segoe UI, Roboto, sans-serif; background:var(--bg); color:var(--text); }
+    .wrap { max-width:980px; margin:24px auto; padding:0 16px; }
+    .card { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:16px; box-shadow:0 1px 2px rgba(0,0,0,.04); }
+    h1 { margin:0 0 6px; font-size:24px; }
+    .sub { color:var(--muted); margin-bottom:14px; }
+    .row { display:flex; gap:10px; flex-wrap:wrap; align-items:end; }
+    label { display:block; font-size:12px; color:var(--muted); margin-bottom:4px; }
+    input, select, textarea, button { font:inherit; }
+    input, select, textarea { width:100%; padding:10px 12px; border:1px solid var(--line); border-radius:10px; background:#fff; color:var(--text); }
+    textarea { resize:vertical; min-height:52px; }
+    .field { min-width:140px; flex:1; }
+    .field.small { flex:0 0 140px; }
+    .field.token { flex:1 1 260px; }
+    button { padding:10px 14px; border:1px solid var(--line); border-radius:10px; background:#fff; cursor:pointer; }
+    button.primary { background:var(--accent); color:#fff; border-color:var(--accent); }
+    button.voice { background:var(--accent2); color:#fff; border-color:var(--accent2); }
+    button.danger { background:#fff; color:var(--danger); border-color:#f1c7c3; }
+    button:disabled { opacity:.6; cursor:not-allowed; }
+    #log { height:52vh; min-height:320px; overflow:auto; padding:12px; border:1px solid var(--line); border-radius:12px; background:#fbfcff; }
+    .msg { margin:10px 0; display:flex; }
+    .msg.user { justify-content:flex-end; }
+    .bubble { max-width:82%; padding:10px 12px; border-radius:12px; white-space:pre-wrap; word-wrap:break-word; }
+    .user .bubble { background:#e8f1ff; border:1px solid #cfe0ff; }
+    .assistant .bubble { background:#f3f6f9; border:1px solid #e3e8ef; }
+    .meta { font-size:12px; color:var(--muted); margin-top:4px; }
+    .status { margin:10px 0; font-size:13px; color:var(--muted); min-height:20px; }
+    .composer { display:flex; gap:10px; margin-top:12px; align-items:flex-end; }
+    .composer textarea { flex:1; }
+    .actions { display:flex; gap:8px; flex-wrap:wrap; }
+    .pill { display:inline-block; padding:2px 8px; border-radius:999px; background:#eef2f7; font-size:12px; color:var(--muted); }
+    @media (max-width:700px){ .bubble{max-width:94%;} .composer{flex-direction:column; align-items:stretch;} .field.small{flex:1;} }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="card">
+      <h1>libAi Voice + Chat</h1>
+      <div class="sub">Mic se bolo ya text likho. Last <span id="turnLabel">4</span> turns context me jayenge. <span class="pill" id="modelPill">loading...</span></div>
+
+      <div class="row" style="margin-bottom:12px;">
+        <div class="field token">
+          <label for="token">Bearer token (agar portal auth chahiye)</label>
+          <input id="token" type="password" placeholder="optional">
+        </div>
+        <div class="field small">
+          <label for="lang">Language</label>
+          <select id="lang"><option value="hi" selected>hi (Hindi)</option><option value="en">en</option><option value="hinglish">hinglish</option></select>
+        </div>
+        <div class="field small">
+          <label for="voice">Voice</label>
+          <select id="voice"><option selected>Ahana</option><option>Satvik</option></select>
+        </div>
+        <div class="field small">
+          <label for="historyTurns">History turns</label>
+          <select id="historyTurns"><option>2</option><option selected>4</option><option>3</option></select>
+        </div>
+      </div>
+
+      <div id="log" aria-live="polite"></div>
+      <div class="status" id="status">Ready.</div>
+
+      <div class="composer">
+        <textarea id="prompt" rows="2" placeholder="Yahan type karo... (Enter = send, Shift+Enter = new line)"></textarea>
+        <div class="actions">
+          <button id="send" class="primary">Send</button>
+          <button id="mic" class="voice">🎤 Speak</button>
+          <button id="stop" class="danger">Stop</button>
+          <button id="clear">Clear</button>
+        </div>
+      </div>
+      <div class="meta">Voice uses WS <code>/v1/speech-to-speech/live</code> (16k PCM16 in, 16k PCM16 out). Chat uses <code>/v1/chat/completions</code> stream.</div>
+    </div>
+  </div>
+
 <script type="module">
-  const element = (id) => document.getElementById(id);
-  const output = element("output");
-  let controller;
+const el = (id) => document.getElementById(id);
+const log = el('log');
+const statusEl = el('status');
+const promptEl = el('prompt');
+const sendBtn = el('send');
+const micBtn = el('mic');
+const stopBtn = el('stop');
+const clearBtn = el('clear');
 
-  function stop() { controller?.abort(); }
+let messages = []; // {role:'user'|'assistant', content:string}
+let chatAbort = null;
+let voice = null; // active voice session
+let player = null;
+let micStream = null;
+let micCtx = null;
+let micSource = null;
+let micProcessor = null;
+let recording = false;
 
-  async function request(path, body, signal) {
-    const headers = {};
-    const token = element("token").value;
-    if (token) headers.Authorization = `Bearer ${token}`;
-    if (typeof body === "string") headers["Content-Type"] = "application/json";
-    const response = await fetch(path, { method: "POST", headers, body, signal });
-    if (!response.ok) throw new Error(`${response.status}: ${await response.text()}`);
-    return response;
-  }
+function setStatus(text) { statusEl.textContent = text; }
+function historyLimit() { return Math.max(1, Number(el('historyTurns').value || 4)); }
+function trimmedHistory() {
+  const max = historyLimit() * 2;
+  return messages.slice(-max).map(m => ({ role: m.role, content: m.content }));
+}
+function authHeaders(extra={}) {
+  const token = el('token').value.trim();
+  return token ? { ...extra, Authorization: `Bearer ${token}` } : extra;
+}
+function scrollLog() { log.scrollTop = log.scrollHeight; }
+function escapeHtml(s){ return s.replace(/[&<>"']/g, c=>({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c])); }
+function addBubble(role, text, id) {
+  const row = document.createElement('div');
+  row.className = `msg ${role}`;
+  if (id) row.dataset.id = id;
+  row.innerHTML = `<div class="bubble">${escapeHtml(text)}</div>`;
+  log.appendChild(row); scrollLog(); return row;
+}
+function updateBubble(row, text) {
+  const b = row.querySelector('.bubble'); if (b) b.textContent = text; scrollLog();
+}
+function renderAll() {
+  log.innerHTML = '';
+  for (const m of messages) addBubble(m.role, m.content);
+}
+function pushTurn(role, content) {
+  const text = (content || '').trim();
+  if (!text) return;
+  messages.push({ role, content: text });
+  const max = historyLimit() * 2;
+  if (messages.length > max) messages = messages.slice(-max);
+}
 
-  async function streamChat(options, signal) {
-    const response = await request("/v1/chat/completions", JSON.stringify({
-      ...options, prompt: element("prompt").value, stream: true,
-    }), signal);
-    if (!response.headers.get("Content-Type")?.startsWith("text/event-stream")) {
-      throw new Error("Expected an SSE response.");
-    }
-    let pending = "";
-    for await (const chunk of response.body.pipeThrough(new TextDecoderStream())) {
-      pending += chunk;
-      let boundary;
-      while ((boundary = pending.indexOf("\n\n")) !== -1) {
-        const event = pending.slice(0, boundary);
-        pending = pending.slice(boundary + 2);
-        if (!event.startsWith("data: ")) continue;
-        const data = event.slice(6);
-        if (data === "[DONE]") return;
-        const frame = JSON.parse(data);
-        if (frame.error) throw new Error(frame.error.message);
-        const delta = frame.choices?.[0]?.delta;
-        output.textContent += delta?.content ?? "";
-        if (delta?.tool_calls) output.textContent += JSON.stringify(delta.tool_calls, null, 2);
+async function loadHealth() {
+  try {
+    const r = await fetch('/health', { headers: authHeaders() });
+    if (!r.ok) throw new Error(r.status);
+    const d = await r.json();
+    el('modelPill').textContent = d.model || 'model';
+  } catch { el('modelPill').textContent = 'server'; }
+}
+loadHealth();
+el('historyTurns').onchange = () => { el('turnLabel').textContent = historyLimit(); };
+
+function stopChat() {
+  if (chatAbort) { chatAbort.abort(); chatAbort = null; }
+}
+function stopPlayer() {
+  if (player) { try { player.close(); } catch {} player = null; }
+}
+async function stopMic() {
+  recording = false;
+  micBtn.textContent = '🎤 Speak';
+  if (micProcessor) { try { micProcessor.disconnect(); } catch {} micProcessor = null; }
+  if (micSource) { try { micSource.disconnect(); } catch {} micSource = null; }
+  if (micCtx) { try { await micCtx.close(); } catch {} micCtx = null; }
+  if (micStream) { for (const t of micStream.getTracks()) try { t.stop(); } catch {} micStream = null; }
+}
+function closeVoice() {
+  if (voice && voice.ws && voice.ws.readyState <= 1) { try { voice.ws.close(); } catch {} }
+  voice = null;
+}
+
+async function sendChat() {
+  const text = promptEl.value.trim();
+  if (!text || recording) return;
+  stopChat();
+  promptEl.value = '';
+  addBubble('user', text);
+  pushTurn('user', text);
+  const assistantRow = addBubble('assistant', '...');
+  let out = '';
+  chatAbort = new AbortController();
+  setStatus('Thinking...');
+  try {
+    const body = {
+      messages: trimmedHistory(),
+      max_tokens: 256,
+      temperature: 0.4,
+      stream: true,
+    };
+    const r = await fetch('/v1/chat/completions', {
+      method: 'POST',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify(body),
+      signal: chatAbort.signal,
+    });
+    if (!r.ok) throw new Error(`${r.status}: ${await r.text()}`);
+    const ct = r.headers.get('content-type') || '';
+    if (!ct.includes('text/event-stream')) {
+      const d = await r.json();
+      out = d.choices?.[0]?.message?.content || JSON.stringify(d);
+    } else {
+      const reader = r.body.getReader();
+      const dec = new TextDecoder();
+      let buf = '';
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        let idx;
+        while ((idx = buf.indexOf('\n\n')) !== -1) {
+          const ev = buf.slice(0, idx); buf = buf.slice(idx + 2);
+          for (const line of ev.split('\n')) {
+            if (!line.startsWith('data: ')) continue;
+            const data = line.slice(6).trim();
+            if (data === '[DONE]') { buf = ''; break; }
+            try {
+              const frame = JSON.parse(data);
+              const delta = frame.choices?.[0]?.delta?.content;
+              if (delta) { out += delta; updateBubble(assistantRow, out); }
+              if (frame.error) throw new Error(frame.error.message || JSON.stringify(frame.error));
+            } catch (e) { if (e instanceof SyntaxError) continue; throw e; }
+          }
+        }
       }
     }
-    throw new Error("Chat stream ended early.");
-  }
+    out = out.trim() || '(empty response)';
+    updateBubble(assistantRow, out);
+    pushTurn('assistant', out);
+    setStatus('Ready.');
+  } catch (e) {
+    if (e.name === 'AbortError') { setStatus('Stopped.'); if (!out) updateBubble(assistantRow, '[stopped]'); }
+    else { setStatus('Chat error.'); updateBubble(assistantRow, `Error: ${e.message}`); }
+  } finally { chatAbort = null; }
+}
 
-  element("chat").onclick = async () => {
-    stop();
-    controller = new AbortController();
-    output.textContent = "";
-    try {
-      const options = JSON.parse(element("options").value);
-      await streamChat(options, controller.signal);
-    } catch (error) {
-      if (error.name !== "AbortError") output.textContent = String(error);
+function makePcmPlayer(sampleRate) {
+  const ctx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate });
+  let cursor = 0;
+  let closed = false;
+  const sources = new Set();
+  return {
+    ctx,
+    async resume() { if (ctx.state !== 'running') await ctx.resume(); },
+    play(int16) {
+      if (closed || !int16.length) return;
+      const buf = ctx.createBuffer(1, int16.length, sampleRate);
+      const ch = buf.getChannelData(0);
+      for (let i = 0; i < int16.length; i++) ch[i] = int16[i] / 32768;
+      const src = ctx.createBufferSource();
+      src.buffer = buf; src.connect(ctx.destination);
+      const now = ctx.currentTime;
+      if (cursor < now + 0.02) cursor = now + 0.02; // small jitter buffer, no big gaps
+      src.start(cursor); cursor += buf.duration;
+      sources.add(src);
+      src.onended = () => sources.delete(src);
+    },
+    remainingMs() {
+      const now = ctx.currentTime;
+      return Math.max(0, (cursor - now) * 1000);
+    },
+    async drainAndClose() {
+      const wait = this.remainingMs() + 250;
+      await new Promise(r => setTimeout(r, wait));
+      await this.close();
+    },
+    async close() {
+      if (closed) return;
+      closed = true;
+      for (const s of sources) { try { s.stop(); } catch {} }
+      sources.clear();
+      try { await ctx.close(); } catch {}
     }
   };
-  element("stop").onclick = stop;
+}
+
+function downsampleTo16k(float32, inRate) {
+  if (inRate === 16000) {
+    const out = new Int16Array(float32.length);
+    for (let i=0;i<float32.length;i++) { const s=Math.max(-1,Math.min(1,float32[i])); out[i]=s<0?s*32768:s*32767; }
+    return out;
+  }
+  const ratio = inRate / 16000;
+  const outLen = Math.floor(float32.length / ratio);
+  const out = new Int16Array(outLen);
+  for (let i=0;i<outLen;i++) {
+    const idx = i * ratio;
+    const i0 = Math.floor(idx), i1 = Math.min(float32.length-1, i0+1);
+    const s = float32[i0] + (float32[i1]-float32[i0]) * (idx-i0);
+    const v = Math.max(-1, Math.min(1, s));
+    out[i] = v < 0 ? v*32768 : v*32767;
+  }
+  return out;
+}
+
+async function startVoice() {
+  if (recording) { await stopVoice(true); return; }
+  if (chatAbort) stopChat();
+  closeVoice(); stopPlayer();
+  if (!navigator.mediaDevices?.getUserMedia) {
+    setStatus('Mic API unavailable. Use HTTPS/localhost or enable insecure-origin flag for this IP.');
+    return;
+  }
+  micBtn.disabled = true;
+  setStatus('Opening mic...');
+  try {
+    // Start mic + websocket in parallel for fast start.
+    const micPromise = navigator.mediaDevices.getUserMedia({ audio: { channelCount:1, echoCancellation:true, noiseSuppression:true, autoGainControl:true } });
+    const url = new URL('/v1/speech-to-speech/live', location.href);
+    url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const ws = new WebSocket(url);
+    ws.binaryType = 'arraybuffer';
+    voice = { ws, finalText:'', assistantText:'', userRow:null, assistantRow:null, done:false, ready:false };
+
+    const wsOpen = new Promise((resolve, reject) => {
+      ws.onopen = () => resolve();
+      ws.onerror = () => reject(new Error('WebSocket connect failed'));
+    });
+
+    ws.onclose = async () => {
+      if (recording) await stopMic();
+      if (voice && !voice.done) setStatus('Voice connection closed.');
+      micBtn.disabled = false;
+    };
+
+    ws.onmessage = async ({ data }) => {
+      if (typeof data !== 'string') {
+        if (!player) return;
+        const bytes = data instanceof ArrayBuffer ? new Uint8Array(data) : new Uint8Array(await data.arrayBuffer());
+        const even = bytes.byteLength - (bytes.byteLength % 2);
+        if (even <= 0) return;
+        const i16 = new Int16Array(bytes.buffer, bytes.byteOffset, even / 2);
+        player.play(i16);
+        return;
+      }
+      let ev; try { ev = JSON.parse(data); } catch { return; }
+      if (ev.type === 'ready') {
+        voice.ready = true;
+        return; // startMicPump is awaited in startVoice
+      }
+      if (ev.type === 'partial_transcript') {
+        if (voice.userRow) updateBubble(voice.userRow, `🎤 ${ev.text || '...'}`);
+        return;
+      }
+      if (ev.type === 'final_transcript') {
+        voice.finalText = (ev.text || '').trim();
+        if (voice.userRow) updateBubble(voice.userRow, voice.finalText || '[no speech]');
+        if (voice.finalText) pushTurn('user', voice.finalText);
+        setStatus('Transcribed. Generating reply...');
+        return;
+      }
+      if (ev.type === 'audio_start') {
+        stopPlayer();
+        const rate = Number(ev.sample_rate || 16000);
+        player = makePcmPlayer(rate);
+        try { await player.resume(); } catch {}
+        voice.assistantRow = addBubble('assistant', ev.assistant_text || '...');
+        setStatus('Speaking...');
+        return;
+      }
+      if (ev.type === 'tool_calls') {
+        if (!voice.assistantRow) voice.assistantRow = addBubble('assistant', '[tool call requested]');
+        updateBubble(voice.assistantRow, '[Tool call requested by model - tool UI not wired in this demo]');
+        return;
+      }
+      if (ev.type === 'done') {
+        voice.done = true;
+        voice.assistantText = (ev.assistant_text || '').trim();
+        if (voice.assistantText) {
+          if (voice.assistantRow) updateBubble(voice.assistantRow, voice.assistantText);
+          else addBubble('assistant', voice.assistantText);
+          pushTurn('assistant', voice.assistantText);
+        }
+        setStatus(voice.assistantText ? 'Reply received.' : 'Ready.');
+        await stopMic();
+        const p = player; player = null;
+        closeVoice();
+        if (p) {
+          setStatus('Playing reply...');
+          try { await p.drainAndClose(); } catch { try { await p.close(); } catch {} }
+        }
+        setStatus('Ready.');
+        return;
+      }
+      if (ev.type === 'no_speech') {
+        voice.done = true;
+        if (voice.userRow) updateBubble(voice.userRow, '[no speech detected]');
+        setStatus('No speech detected.');
+        await stopMic(); stopPlayer(); closeVoice();
+        return;
+      }
+      if (ev.type === 'error') {
+        voice.done = true;
+        setStatus('Voice error: ' + (ev.detail || 'unknown'));
+        if (voice.assistantRow) updateBubble(voice.assistantRow, `Error: ${ev.detail || 'unknown'}`);
+        else addBubble('assistant', `Error: ${ev.detail || 'unknown'}`);
+        await stopMic(); stopPlayer(); closeVoice();
+        return;
+      }
+      if (ev.type === 'context_request') {
+        try { ws.send(JSON.stringify({type:'context', content:''})); } catch {}
+        return;
+      }
+    };
+
+    const [stream] = await Promise.all([micPromise, wsOpen]);
+    micStream = stream;
+    ws.send(JSON.stringify({
+      type: 'start',
+      lang: el('lang').value || 'hi',
+      voice: el('voice').value || 'Ahana',
+      max_tokens: 96,
+      temperature: 0.4,
+      response_format: 'pcm16',
+      output_codec: null,
+      input_sample_rate: 16000,
+      audio_frame_bytes: 960,
+      idle_timeout_ms: 700,
+      context_from_client: false,
+      messages: trimmedHistory(),
+    }));
+
+    // Start immediately; server sends `ready` quickly but audio can flow as soon as socket is open.
+    voice.userRow = addBubble('user', '🎤 Listening...');
+    setStatus('Listening... boliye, phir Stop dabaiye.');
+    recording = true;
+    micBtn.textContent = '⏹ Stop Mic';
+    micBtn.disabled = false;
+    await startMicPump(ws);
+  } catch (e) {
+    await stopMic(); closeVoice();
+    setStatus('Mic/voice start failed: ' + e.message);
+    micBtn.disabled = false;
+  }
+}
+
+async function startMicPump(ws) {
+  micCtx = new (window.AudioContext || window.webkitAudioContext)();
+  const sourceRate = micCtx.sampleRate;
+  await micCtx.resume();
+  micSource = micCtx.createMediaStreamSource(micStream);
+  // ScriptProcessor is deprecated but simple and broadly compatible.
+  const bufSize = 4096;
+  micProcessor = micCtx.createScriptProcessor(bufSize, 1, 1);
+  let pending = new Int16Array(0);
+  const targetChunkSamples = 1600; // 100ms @ 16k
+  micProcessor.onaudioprocess = (e) => {
+    if (!recording || ws.readyState !== WebSocket.OPEN) return;
+    const input = e.inputBuffer.getChannelData(0);
+    const pcm16 = downsampleTo16k(input, sourceRate);
+    // concat pending + pcm16
+    const merged = new Int16Array(pending.length + pcm16.length);
+    merged.set(pending, 0); merged.set(pcm16, pending.length);
+    let off = 0;
+    while (merged.length - off >= targetChunkSamples) {
+      const chunk = merged.slice(off, off + targetChunkSamples);
+      ws.send(chunk.buffer);
+      off += targetChunkSamples;
+    }
+    pending = merged.slice(off);
+  };
+  micSource.connect(micProcessor);
+  micProcessor.connect(micCtx.destination);
+}
+
+async function stopVoice(sendStop) {
+  if (!recording && !voice) return;
+  const ws = voice?.ws;
+  await stopMic();
+  if (sendStop && ws && ws.readyState === WebSocket.OPEN) {
+    try { ws.send(JSON.stringify({ type: 'stop' })); } catch {}
+    setStatus('Processing voice...');
+  }
+}
+
+sendBtn.onclick = sendChat;
+micBtn.onclick = () => { if (recording) stopVoice(true); else startVoice(); };
+stopBtn.onclick = async () => {
+  stopChat();
+  if (recording) await stopVoice(true);
+  else { closeVoice(); stopPlayer(); await stopMic(); setStatus('Stopped.'); }
+};
+clearBtn.onclick = async () => {
+  stopChat(); await stopMic(); closeVoice(); stopPlayer();
+  messages = []; renderAll(); setStatus('Cleared.');
+};
+promptEl.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendChat(); }
+});
+el('turnLabel').textContent = historyLimit();
 </script>
+</body>
+</html>

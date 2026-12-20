@@ -796,6 +796,8 @@ async def speech_to_speech_live(socket: WebSocket):
         input_sr = int(config.input_sample_rate)
         bytes_per_second = input_sr * 2
         max_audio_bytes = 20 * bytes_per_second
+        partial_interval = max(bytes_per_second // 2, 3200)  # ~0.5s rolling partials
+        min_partial_bytes = max(bytes_per_second // 3, 3200)   # need >=0.33s speech before partial
         await socket.send_json({
             "type": "ready", "input_format": "pcm16", "sample_rate": input_sr, "turn_id": turn_id,
             "idle_timeout_ms": config.idle_timeout_ms,
@@ -840,7 +842,7 @@ async def speech_to_speech_live(socket: WebSocket):
             audio.extend(chunk)
             last_audio_at = time.perf_counter()
             input_deadline = last_audio_at + config.idle_timeout_ms / 1000
-            if len(audio) - last_partial_at >= bytes_per_second and (partial is None or partial.done()):
+            if len(audio) >= min_partial_bytes and len(audio) - last_partial_at >= partial_interval and (partial is None or partial.done()):
                 if partial is not None:
                     await partial
                 last_partial_at = len(audio)
@@ -857,12 +859,27 @@ async def speech_to_speech_live(socket: WebSocket):
         pcm = bytes(audio)
         if input_sr != TARGET_SR:
             pcm = resample_poly(np.frombuffer(pcm, dtype='<i2').astype(np.float32), TARGET_SR, input_sr).astype('<i2').tobytes()
-        if partial is not None and input_sr == TARGET_SR:
-            transcript, stt_ms = await partial
-        else:
-            transcript, stt_ms = await recognize(pcm)
+        partial_transcript = ""
+        if partial is not None:
+            try:
+                partial_transcript, _ = await partial
+            except Exception:
+                partial_transcript = ""
+        transcript, stt_ms = await recognize(pcm)
+        # If final missed but rolling partial caught speech, keep partial.
+        if not transcript.strip() and partial_transcript.strip():
+            transcript = partial_transcript
+        # Very short utterances: pad a bit for conformer stability.
         if not transcript.strip() and (TARGET_SR * 2) // 5 <= len(pcm) <= (TARGET_SR * 2) and any(pcm):
             transcript, stt_ms = await recognize(pcm + bytes((TARGET_SR * 2) // 5))
+        # Low-volume mic: normalize and retry once before giving up.
+        if not transcript.strip() and any(pcm):
+            import numpy as _np
+            arr = _np.frombuffer(pcm, dtype='<i2').astype(_np.float32)
+            peak = float(_np.max(_np.abs(arr))) if arr.size else 0.0
+            if 0 < peak < 1500:
+                boosted = _np.clip(arr * (12000.0 / peak), -32768, 32767).astype('<i2').tobytes()
+                transcript, stt_ms = await recognize(boosted)
         final_stt_ms = round((time.perf_counter() - stopped_at) * 1000, 2)
         options = config.options
         skip_lookup = (
