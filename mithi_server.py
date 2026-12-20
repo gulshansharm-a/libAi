@@ -84,7 +84,7 @@ class TTSRequest(BaseModel):
     lang: str = "hi"
     voice: str = "ahana"
     response_format: Literal["pcm", "pcm16", "wav"] = "wav"
-    n_predict: int = Field(default=512, ge=1, le=4096)
+    n_predict: int | None = Field(default=None, ge=1, le=4096)
     seed: int = Field(default=-1, ge=-1, le=4294967295)
 
 
@@ -115,7 +115,7 @@ async def speech(req: TTSRequest, request: Request):
             piece for piece in await loop.run_in_executor(executor, model.split, text, lang)
             if any(char.isalnum() for char in piece)
         ]
-        remaining = req.n_predict * rate * 80 // 1000
+        remaining = None if req.n_predict is None else req.n_predict * rate * 80 // 1000
         for index, piece in enumerate(pieces):
             data = await loop.run_in_executor(executor, render, model, piece, lang, voice, seed)
             data = smooth_silence(data, native_sr)
@@ -127,13 +127,15 @@ async def speech(req: TTSRequest, request: Request):
                 x_old = np.linspace(0.0, 1.0, num=data.shape[0], endpoint=False, dtype=np.float32)
                 x_new = np.linspace(0.0, 1.0, num=n, endpoint=False, dtype=np.float32)
                 data = np.interp(x_new, x_old, data).astype(np.float32)
-            data = np.clip(data[:max(1, remaining)], -1.0, 1.0)
-            remaining -= data.size
+            if remaining is not None:
+                data = data[:remaining]
+                remaining -= data.size
+            data = np.clip(data, -1.0, 1.0)
             if req.response_format == "pcm":
                 yield data.astype("<f4", copy=False).tobytes()
             else:
                 yield (data * 32767).astype("<i2").tobytes()
-            if remaining <= 0:
+            if remaining == 0:
                 break
 
     async def audio():

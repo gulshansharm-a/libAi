@@ -31,7 +31,6 @@ TARGET_SR = 16000
 TTS_SR = int(os.getenv("TTS_SAMPLE_RATE", "16000"))  # 16k keeps voice clear but lighter on network/GPU
 STT_THREADS = int(os.getenv("STT_INTRA_THREADS", "4"))
 STT_DEVICE = os.getenv("STT_DEVICE", "cpu").lower()
-SPEECH_TEXT_LIMIT = 500
 SENTENCE_END = re.compile(r"""(?:[।॥!?！？。]+|\.{2,}|[.](?=\s|["'”’»)\]]+\s))["'”’»)\]]*""")
 CLAUSE_END = re.compile(r"[,;:，、](?=\s)")
 SPEECH_PIECE_CHARS = 60
@@ -40,7 +39,7 @@ MIN_SPEECH_PIECE_CHARS = 16
 
 DEFAULT_SYSTEM = (
     "You are a helpful voice assistant. For spoken replies, use the same language as the user, "
-    "in at most 2 short natural spoken sentences. Plain text only: no markdown, "
+    "and finish your explanation naturally. Plain text only: no markdown, "
     "no bullet points, no headings, no links, no citations."
 )
 
@@ -164,12 +163,10 @@ def clean_speech_text(text: str) -> str:
         s = line.strip()
         if not s:
             continue
-        if s.startswith(("*", "#", "- ", "•", "1.", "2.", "3.")):
-            continue
-        lines.append(s)
+        lines.append(re.sub(r"^(?:#{1,6}|[-*•]|\d+[.)])\s+", "", s))
     out = " ".join(lines)
     out = out.replace("**", "").replace("__", "").replace("`", "")
-    text = " ".join(out.split())[:SPEECH_TEXT_LIMIT]
+    text = " ".join(out.split())
     return text if any(char.isalnum() for char in text) else ""
 
 
@@ -195,7 +192,6 @@ def _speech_boundary(text: str, limit: int):
 async def speech_sentences(chunks) -> AsyncIterator[tuple[str, float]]:
     """Turn Qwen deltas into sentences or shorter phrases for long lines."""
     pending = ""
-    remaining = SPEECH_TEXT_LIMIT
     limit = FIRST_SPEECH_PIECE_CHARS
     first_token_ms = 0.0
     async with aclosing(chunks):
@@ -205,15 +201,12 @@ async def speech_sentences(chunks) -> AsyncIterator[tuple[str, float]]:
             first_token_ms = chunk["first_token_ms"]
             pending = (pending + chunk["content"]).lstrip()
             while end := _speech_boundary(pending, limit):
-                sentence = clean_speech_text(pending[:end])[:remaining]
+                sentence = clean_speech_text(pending[:end])
                 pending = pending[end:].lstrip()
                 if sentence:
                     yield sentence, first_token_ms
                     limit = SPEECH_PIECE_CHARS
-                    remaining -= len(sentence) + 1
-                    if remaining <= 0:
-                        return
-        tail = clean_speech_text(pending)[:remaining]
+        tail = clean_speech_text(pending)
         if tail:
             yield tail, first_token_ms
 
@@ -226,7 +219,7 @@ async def tts_stream(
     lang: str = DEFAULT_LANG,
     voice: str = DEFAULT_VOICE,
     response_format: str = "pcm16",
-    max_frames: int = 512,
+    max_frames: int | None = None,
 ) -> AsyncIterator[bytes]:
     import aiohttp
 
@@ -239,8 +232,9 @@ async def tts_stream(
         "lang": lang,
         "stream": True,
         "response_format": response_format,
-        "n_predict": max_frames,
     }
+    if max_frames is not None:
+        payload["n_predict"] = max_frames
     timeout = aiohttp.ClientTimeout(total=300, sock_connect=10)
 
     alignment = {"pcm": 4, "pcm16": 2}.get(response_format, 1)

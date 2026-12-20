@@ -13,6 +13,7 @@ from urllib.parse import quote, unquote
 
 from fastapi import FastAPI, HTTPException, File, Form, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, JsonValue, ValidationError, model_validator
 from dotenv import load_dotenv
@@ -31,14 +32,13 @@ AI_DATA_DIR = Path(__file__).parent / "data"
 from model_engine import generate, generate_stream, load_model, ModelContextError, MODEL_ID, QUANT_MODE, MAX_CONCURRENCY
 
 logger = logging.getLogger("uvicorn.error")
-VOICE_TOOL_BUDGET = 256
 VOICE_STYLE_PROMPT = (
-    "Voice reply style: Reply in modern spoken Hindi written in Devanagari script. "
-    "Use a natural, contemporary Gen-Z/professional tone with a light mix of common "
-    "English words where it sounds natural. Do not use old-fashioned or overly formal "
-    "Hindi. This reply will be spoken aloud, so use plain conversational sentences, "
-    "no markdown and no bracketed citations; if you reference the book, say it "
-    "conversationally (for example, 'jemh103, page 5 ke hisaab se')."
+    "आवाज़ में जवाब दे रहे हो। हिंदी के शब्द हमेशा देवनागरी में लिखो, भले ही सवाल "
+    "Roman Hindi में आया हो। हर शब्द एक ही लिपि में लिखो: ‘भाई’, ‘क्यों’, ‘समझो’। "
+    "English शब्द अपनी सामान्य spelling में रखो। जैसे ‘बिल्कुल, एक example से समझते हैं।’ "
+    "आज की बोलचाल की हिंदी बोलो: लहजा दोस्ताना और professional हो। जहाँ सहज लगे, "
+    "वहाँ आम English शब्द मिलाओ। भारी, किताबी हिंदी और ज़बरदस्ती का slang मत इस्तेमाल करो। "
+    "Markdown मत लगाओ। किताब का हवाला देना हो तो बोलकर दो, जैसे ‘jemh103 के पेज पाँच पर’।"
 )
 
 # Only skip optional book retrieval when the entire turn is a greeting.
@@ -141,12 +141,26 @@ class ToolSelection(BaseModel):
     function: FunctionDef
 
 
+def identity_prompt(voice: Optional[str] = None) -> str:
+    v = (voice or "").strip().lower()
+    if v in ("satvik", "satvit"):
+        persona = "Your name is Satvik and you are male."
+    else:
+        # Default to Ahana persona when voice is Ahana/unknown.
+        persona = "Your name is Ahana and you are female."
+    return (
+        f"{persona} You were developed by Amacle Technologies. "
+        "Only mention your name, gender, or who developed you if the user asks about you."
+    )
+
+
 class ConversationOptions(SamplingOptions):
     messages: List[ChatMessage] = Field(default_factory=list)
     tools: Optional[List[ToolDef]] = None
     tool_choice: Optional[Union[Literal["auto", "none", "required"], ToolSelection]] = None
     system: Optional[str] = None
     prompt: Optional[str] = None
+    voice: Optional[str] = None
 
     @model_validator(mode="after")
     def validate_tool_choice(self):
@@ -472,8 +486,13 @@ def conversation_messages(options: ConversationOptions, prompt: Optional[str], d
     system = options.system
     if system is None and not any(message["role"] == "system" for message in messages):
         system = default_system
+    identity = identity_prompt(getattr(options, "voice", None))
     if system:
+        if "Amacle Technologies" not in system:
+            system = f"{system}\n\n{identity}"
         messages.insert(0, {"role": "system", "content": system})
+    elif identity:
+        messages.insert(0, {"role": "system", "content": identity})
     if prompt is not None:
         messages.append({"role": "user", "content": prompt})
     return messages
@@ -498,14 +517,12 @@ async def generate_reply(options, messages, *, search_only=False):
     tools = options.selected_tools()
     required = options.tool_choice == "required" or isinstance(options.tool_choice, ToolSelection)
     voice_tools = bool(tools) and isinstance(options, SpeechOptions)
-    max_tokens = VOICE_TOOL_BUDGET if voice_tools else options.max_tokens
     choice = options.tool_choice or "auto"
     if isinstance(choice, ToolSelection):
         choice = {"type": "function", "function": {"name": choice.function.name}}
     generation = options.generation_options()
     if search_only:
         # The live search stage only needs a single short keyword query.
-        max_tokens = 96
         generation["temperature"] = 0
         required = True
         if choice == "auto":
@@ -520,7 +537,7 @@ async def generate_reply(options, messages, *, search_only=False):
         try:
             result = await generate(
                 messages=messages, tools=tools, tool_choice=choice,
-                max_new_tokens=max_tokens, **generation,
+                max_new_tokens=options.max_tokens, **generation,
             )
         except ModelContextError as exc:
             if search_only or not voice_tools or attempt:
@@ -625,6 +642,9 @@ async def list_models():
     }
 
 
+app.mount("/demo-assets", StaticFiles(directory=Path(__file__).parent / "web" / "vendor"), name="demo-assets")
+
+
 @app.get("/demo", include_in_schema=False)
 async def demo():
     return FileResponse(Path(__file__).with_name("web") / "index.html")
@@ -666,8 +686,8 @@ def _speech_messages(transcript: str, options: SpeechOptions):
         prompt = prompt.replace("{transcript}", transcript) if "{transcript}" in prompt else f"{prompt}\n\n{transcript}"
     elif not options.messages or options.messages[-1].role != "tool":
         prompt = transcript
-        if options.system is None and not options.messages and not options.selected_tools():
-            prompt += "\n\nAnswer in at most 2 short sentences, plain text only, no markdown, no lists, no citations."
+    if prompt and not options.selected_tools() and re.search(r"[a-zA-Z]", transcript):
+        prompt += "\n\nजवाब की लिपि: बोलचाल की हिंदी देवनागरी में लिखो। सिर्फ़ English शब्द Latin लिपि में रखो।"
     messages = conversation_messages(options, prompt, DEFAULT_SYSTEM)
     # Voice-only style instruction: text chat is deliberately left untouched.
     if messages and messages[0]["role"] == "system":
