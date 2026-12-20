@@ -27,6 +27,8 @@ Returns:
     "promptMode": "auto",
     "prompt": "...",
     "knowledge": "book",
+    "outsideKnowledge": "medium",
+    "replyLength": "short",
     "elaboration": "medium",
     "length": "medium",
     "chunkSize": 800,
@@ -40,9 +42,14 @@ Returns:
 }
 ```
 
-- `promptMode=manual` → the demo uses `settings.prompt` as the system message.
+- `promptMode=manual` → the demo uses `settings.prompt` as the base system message.
 - Otherwise it uses `systemPrompt`.
 - `topK` is passed to search.
+- `outsideKnowledge` controls how much general knowledge is allowed. Accepted values:
+  `none`/`0`, `low`/`1-33`, `medium`/`34-66` (default), `high`/`67-100`/`true`.
+- `replyLength` controls answer size: `short` (1-2 sentences), `medium` (one paragraph),
+  `long` (detailed steps). Numeric values are also accepted.
+- The demo appends all of these as explicit rules to the system prompt.
 
 ### `GET /api/ai/search?ai_id=<ai_id>&q=<query>&topK=<1-8>`
 Returns:
@@ -86,5 +93,8 @@ The service will then call `<AI_API_UPSTREAM>/api/ai/settings` and
 - Voice: the same system prompt is sent with the WS `start` message. After
   `final_transcript`, the UI calls search and sends the excerpts as a `context` message
   before the server's 4s context window closes.
-- If search returns `count=0`, the context says `book me iska jawab nahi hai` and the
-  system prompt instructs the model to answer exactly that.
+- Small talk and identity questions (for example "tum kon ho?") skip book search.
+- If search returns `count=0`, the context says `No matching excerpt was provided.`
+  The system prompt then decides: with `outsideKnowledge=none` the model must reply
+  exactly `book me iska jawab nahi hai`; with `low/medium/high` it answers from general
+  knowledge instead.

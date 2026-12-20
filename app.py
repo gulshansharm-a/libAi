@@ -315,6 +315,28 @@ def _load_ai_json(name: str, default):
         return default
 
 
+def _normalize_ai_settings(data: Dict[str, Any]) -> Dict[str, Any]:
+    """Expose stable setting names even when upstream uses aliases."""
+    settings = data.get("settings")
+    if not isinstance(settings, dict):
+        settings = {}
+        data["settings"] = settings
+    aliases = {
+        "outsideKnowledge": ("outsideKnowledge", "outside_knowledge", "outsideKnowledgeAllowed", "outside"),
+        "replyLength": ("replyLength", "reply_length", "answerLength", "length"),
+    }
+    for canonical, names in aliases.items():
+        if canonical in settings:
+            continue
+        for name in names:
+            if name in settings:
+                settings[canonical] = settings[name]
+                break
+    settings.setdefault("outsideKnowledge", "medium")
+    settings.setdefault("replyLength", "medium")
+    return data
+
+
 async def _proxy_ai_endpoint(path: str, params: Dict[str, str]) -> Optional[Dict[str, Any]]:
     if not AI_API_UPSTREAM:
         return None
@@ -336,13 +358,13 @@ async def ai_settings(ai_id: str = ""):
     ai_id = ai_id.strip()
     upstream = await _proxy_ai_endpoint("/api/ai/settings", {"ai_id": ai_id})
     if upstream is not None:
-        return upstream
+        return _normalize_ai_settings(upstream)
     registry = _load_ai_json("ai_settings.json", {})
     entry = registry.get(ai_id)
     if not isinstance(entry, dict):
         raise HTTPException(404, "Unknown ai_id")
     settings = entry.get("settings") if isinstance(entry.get("settings"), dict) else {}
-    return {
+    return _normalize_ai_settings({
         "ok": True,
         "ai_id": ai_id,
         "title": entry.get("title", ai_id),
@@ -350,7 +372,7 @@ async def ai_settings(ai_id: str = ""):
         "files": entry.get("files", []),
         "settings": settings,
         "systemPrompt": entry.get("systemPrompt", ""),
-    }
+    })
 
 
 @app.get("/api/ai/search")

@@ -5,10 +5,12 @@
     "files": ["jemh103.pdf"],
     "settings": {
       "promptMode": "auto",
-      "prompt": "You are a helpful Class 10 Maths tutor. Answer only from the supplied book excerpts and cite file/page.",
+      "prompt": "You are a helpful Class 10 Maths tutor. Answer from the book excerpts when available and cite file/page.",
       "knowledge": "book",
+      "outsideKnowledge": "medium",
+      "replyLength": "short",
       "elaboration": "medium",
-      "length": "medium",
+      "length": "short",
       "chunkSize": 800,
       "overlap": 100,
       "topK": 4,
@@ -16,6 +18,6 @@
       "reranker": "none",
       "ocr": true
     },
-    "systemPrompt": "You are a Class 10 Maths tutor. Answer the user strictly from the book excerpts provided in the conversation. Always cite the source as file and page, for example [jemh103.pdf p.5]. If the excerpts do not contain the answer, reply exactly: book me iska jawab nahi hai. Be concise in Hindi/Hinglish unless the user asks for detail."
+    "systemPrompt": "You are a Class 10 Maths tutor. When book excerpts are supplied, answer from them and cite the source as [file p.page]. Be friendly in Hindi/Hinglish."
   }
 }
