@@ -3,8 +3,10 @@
 Open the demo with a book id:
 
 ```
-https://spbooks.zunoproperties.com/demo?token=<token>&ai_id=10-maths-71fef1
+https://spbooks.zunoproperties.com/demo?token=<token>&ai_id=10-maths-b3cc9b
 ```
+
+Known working ids: `10-maths-b3cc9b`, `10-maths-71fef1`.
 
 The demo reads `ai_id` from the URL (the fixed `token` is auth only and is ignored for AI config).
 
@@ -71,19 +73,23 @@ Returns:
 
 ## Data source
 
-By default the APIs read:
+The browser first calls the canonical public API at `https://spbooks.myepg.info`
+(CORS-enabled, no token needed). If that host is unreachable from the browser, it
+falls back to the same-origin APIs implemented here.
+
+Local fallback data:
 
 - `data/ai_settings.json` — registry of AI ids and their settings.
 - `data/ai_index.json` — PDF text excerpts used by search.
 
-To proxy to an existing upstream service instead, set in `.env`:
+`AI_API_UPSTREAM` in `.env` controls the backend fallback proxy; default:
 
 ```
-AI_API_UPSTREAM=https://your-upstream.example.com
+AI_API_UPSTREAM=https://spbooks.myepg.info
 ```
 
-The service will then call `<AI_API_UPSTREAM>/api/ai/settings` and
-`<AI_API_UPSTREAM>/api/ai/search` with the same parameters.
+If the upstream cannot be reached from the server, the local JSON files are used,
+so the demo still works with known ids.
 
 ## Demo behaviour
 

@@ -104,6 +104,7 @@ let recording = false;
 // Book-specific AI loaded from ?ai_id=... in the URL.
 const queryParams = new URL(location.href).searchParams;
 const aiId = (queryParams.get('ai_id') || '').trim();
+const AI_API_BASE = 'https://spbooks.myepg.info'; // public, CORS-enabled book API
 let aiSettings = null;
 let aiSystemPrompt = '';
 let aiSearchTopK = 4;
@@ -142,17 +143,27 @@ function pushTurn(role, content) {
   if (messages.length > max) messages = messages.slice(-max);
 }
 
+async function aiFetch(path) {
+  // Prefer the canonical public API. If the browser cannot reach it, fall back
+  // to the same-origin proxy implemented in this service.
+  try {
+    const r = await fetch(`${AI_API_BASE}${path}`, { mode: 'cors' });
+    if (r.status < 500) return r;
+  } catch {}
+  return fetch(path);
+}
+
 async function loadAiSettings() {
   if (!aiId) {
     el('modelPill').title = 'Add &ai_id=<book-id> to the URL for book-aware answers.';
     return;
   }
   try {
-    const r = await fetch(`/api/ai/settings?ai_id=${encodeURIComponent(aiId)}`);
+    const r = await aiFetch(`/api/ai/settings?ai_id=${encodeURIComponent(aiId)}`);
     const d = await r.json();
-    if (r.status === 404) throw new Error('ai_id galat hai (404)');
-    if (r.status === 400) throw new Error('ai_id missing (400)');
-    if (!r.ok || !d.ok) throw new Error(d.detail || `HTTP ${r.status}`);
+    if (r.status === 404) throw new Error(d.error || 'ai_id galat hai (404)');
+    if (r.status === 400) throw new Error(d.error || 'ai_id missing (400)');
+    if (!r.ok || !d.ok) throw new Error(d.error || d.detail || `HTTP ${r.status}`);
     aiSettings = d;
     const s = d.settings || {};
     aiSearchTopK = Math.max(1, Math.min(8, Number(s.topK) || 4));
@@ -170,9 +181,9 @@ async function loadAiSettings() {
 async function searchBook(question) {
   if (!aiId) return { text: '', found: false };
   try {
-    const url = `/api/ai/search?ai_id=${encodeURIComponent(aiId)}` +
+    const path = `/api/ai/search?ai_id=${encodeURIComponent(aiId)}` +
       `&q=${encodeURIComponent(question)}&topK=${aiSearchTopK}`;
-    const r = await fetch(url);
+    const r = await aiFetch(path);
     const d = await r.json();
     if (!r.ok || !d.ok) return { text: '', found: false };
     const results = Array.isArray(d.results) ? d.results : [];
@@ -190,7 +201,8 @@ async function searchBook(question) {
 }
 
 function outsideKnowledgeLevel() {
-  const v = aiSettings?.settings?.outsideKnowledge;
+  const s0 = aiSettings?.settings || {};
+  const v = s0.outsideKnowledge ?? s0.knowledge;
   if (typeof v === 'number') return v <= 0 ? 'none' : v <= 33 ? 'low' : v < 67 ? 'medium' : 'high';
   const s = String(v ?? 'medium').toLowerCase();
   if (['none', 'never', 'false', '0', 'off', 'bookonly', 'book_only', 'book only'].includes(s)) return 'none';

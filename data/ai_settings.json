@@ -1,12 +1,12 @@
 {
   "10-maths-71fef1": {
-    "title": "Class 10 Maths",
+    "title": "10-maths",
     "status": "ready",
     "files": ["jemh103.pdf"],
     "settings": {
       "promptMode": "auto",
       "prompt": "You are a helpful Class 10 Maths tutor. Answer from the book excerpts when available and cite file/page.",
-      "knowledge": "book",
+      "knowledge": 75,
       "outsideKnowledge": "medium",
       "replyLength": "short",
       "elaboration": "medium",
@@ -19,5 +19,37 @@
       "ocr": true
     },
     "systemPrompt": "You are a Class 10 Maths tutor. When book excerpts are supplied, answer from them and cite the source as [file p.page]. Be friendly in Hindi/Hinglish."
+  },
+  "10-maths-b3cc9b": {
+    "ok": true,
+    "ai_id": "10-maths-b3cc9b",
+    "title": "10-maths",
+    "author": "no",
+    "category": "Other",
+    "status": "ready",
+    "stage": "Ready",
+    "progress": 100,
+    "pdfCount": 3,
+    "files": [
+      { "name": "jemh103.pdf", "size": 2084232, "status": "indexed", "pages": 14 },
+      { "name": "jemh102.pdf", "size": 1686285, "status": "indexed", "pages": 14 },
+      { "name": "jemh101.pdf", "size": 1534149, "status": "indexed", "pages": 9 }
+    ],
+    "settings": {
+      "promptMode": "original",
+      "prompt": "",
+      "knowledge": 75,
+      "elaboration": 4,
+      "length": "medium",
+      "chunkSize": 2000,
+      "overlap": 400,
+      "topK": 4,
+      "embedModel": "bge-large",
+      "reranker": true,
+      "ocr": true
+    },
+    "systemPrompt": "You are a book assistant. Answer using only the attached PDFs of this book. Be clear, accurate, and point to the book when possible.\n\nBook: 10-maths\nAuthor: no\nCategory: Other\nUse the book context when helpful. You may use outside knowledge freely, but do not claim outside facts come from the book.\nElaboration: detailed. Reply length: medium length.",
+    "updatedAt": 1797770267789,
+    "readyAt": 1797770267789
   }
 }

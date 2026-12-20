@@ -322,7 +322,7 @@ def _normalize_ai_settings(data: Dict[str, Any]) -> Dict[str, Any]:
         settings = {}
         data["settings"] = settings
     aliases = {
-        "outsideKnowledge": ("outsideKnowledge", "outside_knowledge", "outsideKnowledgeAllowed", "outside"),
+        "outsideKnowledge": ("outsideKnowledge", "outside_knowledge", "outsideKnowledgeAllowed", "outside", "knowledge"),
         "replyLength": ("replyLength", "reply_length", "answerLength", "length"),
     }
     for canonical, names in aliases.items():
