@@ -144,10 +144,18 @@ class ToolSelection(BaseModel):
 def identity_prompt(voice: Optional[str] = None) -> str:
     v = (voice or "").strip().lower()
     if v in ("satvik", "satvit"):
-        persona = "Your name is Satvik and you are male."
+        persona = (
+            "Your name is Satvik and you are male. "
+            "When speaking Hindi, use masculine self-references and verb forms (for example: 'मैं करता हूँ', 'मैं तैयार हूँ', 'बताता हूँ'), not feminine forms."
+        )
     else:
         # Default to Ahana persona when voice is Ahana/unknown.
-        persona = "Your name is Ahana and you are female."
+        persona = (
+            "Your name is Ahana and you are female. "
+            "When speaking Hindi, always use feminine self-references and verb forms for yourself "
+            "(for example: 'मैं बताती हूँ', 'मैं समझाती हूँ', 'मैं कर सकती हूँ', 'मैं देखती हूँ', 'मैं आ गई हूँ'). "
+            "Never use masculine forms for yourself like 'बताता हूँ', 'समझाता हूँ', 'करता हूँ', 'गया हूँ'."
+        )
     return (
         f"{persona} You were developed by Amacle Technologies. "
         "Only mention your name, gender, or who developed you if the user asks about you."
