@@ -210,7 +210,7 @@ class SpeechJsonRequest(SpeechOptions):
 class LiveSpeechStart(BaseModel):
     type: Literal["start"]
     options: SpeechOptions = Field(default_factory=SpeechOptions)
-    idle_timeout_ms: int = Field(default=700, ge=300, le=5000)
+    idle_timeout_ms: int = Field(default=700, ge=0, le=300000)  # 0 = manual stop only
     audio_frame_bytes: Optional[int] = Field(default=960, ge=320, le=65536)  # small frames = less network choke
     context_from_client: bool = False
     context_timeout_ms: int = Field(default=1200, ge=100, le=4000)
@@ -805,12 +805,12 @@ async def speech_to_speech_live(socket: WebSocket):
             "output_codec": config.output_codec, "output_sample_rate": TTS_SR,
         })
         stage = "input"
-        input_deadline = time.perf_counter() + 30
+        idle_s = (config.idle_timeout_ms / 1000) if config.idle_timeout_ms > 0 else None
+        input_deadline = time.perf_counter() + 30  # wait for first audio
         while True:
+            timeout = max(0, input_deadline - time.perf_counter()) if input_deadline is not None else None
             try:
-                event = await asyncio.wait_for(
-                    socket.receive(), timeout=max(0, input_deadline - time.perf_counter()),
-                )
+                event = await asyncio.wait_for(socket.receive(), timeout=timeout) if timeout is not None else await socket.receive()
             except TimeoutError:
                 if audio:
                     stop_reason = "idle"
@@ -841,7 +841,8 @@ async def speech_to_speech_live(socket: WebSocket):
                 raise HTTPException(413, "Live audio is limited to 20 seconds")
             audio.extend(chunk)
             last_audio_at = time.perf_counter()
-            input_deadline = last_audio_at + config.idle_timeout_ms / 1000
+            # Manual mode (idle_timeout_ms=0): stop only on explicit stop/pause button.
+            input_deadline = (last_audio_at + idle_s) if idle_s is not None else None
             if len(audio) >= min_partial_bytes and len(audio) - last_partial_at >= partial_interval and (partial is None or partial.done()):
                 if partial is not None:
                     await partial

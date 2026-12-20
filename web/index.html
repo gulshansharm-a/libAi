@@ -410,16 +410,16 @@ async function startVoice() {
       output_codec: null,
       input_sample_rate: 16000,
       audio_frame_bytes: 960,
-      idle_timeout_ms: 700,
+      idle_timeout_ms: 0, // manual stop only; do not auto-cut user speech
       context_from_client: false,
       messages: trimmedHistory(),
     }));
 
     // Start immediately; server sends `ready` quickly but audio can flow as soon as socket is open.
     voice.userRow = addBubble('user', '🎤 Listening...');
-    setStatus('Listening... boliye, phir Stop dabaiye.');
+    setStatus('Listening... boliye (poori baat bolo), jab khatam ho tab ⏹ Stop dabao.');
     recording = true;
-    micBtn.textContent = '⏹ Stop Mic';
+    micBtn.textContent = '⏹ Stop / Send';
     micBtn.disabled = false;
     await startMicPump(ws);
   } catch (e) {
