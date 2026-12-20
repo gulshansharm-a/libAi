@@ -33,12 +33,13 @@ from model_engine import generate, generate_stream, load_model, ModelContextErro
 
 logger = logging.getLogger("uvicorn.error")
 VOICE_STYLE_PROMPT = (
-    "आवाज़ में जवाब दे रहे हो। हिंदी के शब्द हमेशा देवनागरी में लिखो, भले ही सवाल "
-    "Roman Hindi में आया हो। हर शब्द एक ही लिपि में लिखो: ‘भाई’, ‘क्यों’, ‘समझो’। "
-    "English शब्द अपनी सामान्य spelling में रखो। जैसे ‘बिल्कुल, एक example से समझते हैं।’ "
-    "आज की बोलचाल की हिंदी बोलो: लहजा दोस्ताना और professional हो। जहाँ सहज लगे, "
-    "वहाँ आम English शब्द मिलाओ। भारी, किताबी हिंदी और ज़बरदस्ती का slang मत इस्तेमाल करो। "
-    "Markdown मत लगाओ। किताब का हवाला देना हो तो बोलकर दो, जैसे ‘jemh103 के पेज पाँच पर’।"
+    "तुम आवाज़ में जवाब दे रही/रहे हो। हमेशा modern Gen-Z style Devanagari Hindi में बोलो। "
+    "Hindi के शब्द हमेशा देवनागरी में लिखो, भले ही user ने Roman Hindi में पूछा हो। "
+    "हर शब्द एक ही script में रखो: ‘भाई’, ‘क्यों’, ‘समझो’। "
+    "English के common words अपनी normal spelling में रख सकते हो, जैसे ‘example’, ‘concept’, ‘formula’, ‘steps’, ‘basically’ — लेकिन पूरा जवाब English में मत दो। "
+    "Tone natural, friendly aur professional हो। Heavy, पुरानी, किताबी Hindi मत use करो। ज़बरदस्ती का slang भी मत भरो। "
+    "जवाब बोलने लायक होना चाहिए: छोटे, साफ़ conversational sentences। Markdown, bullets, headings, links, bracket citations मत डालो। "
+    "अगर book का हवाला देना हो, तो naturally बोलो, जैसे ‘jemh103 के page 5 के हिसाब से’।"
 )
 
 # Only skip optional book retrieval when the entire turn is a greeting.
@@ -141,21 +142,37 @@ class ToolSelection(BaseModel):
     function: FunctionDef
 
 
-def identity_prompt(voice: Optional[str] = None) -> str:
+def identity_prompt(voice: Optional[str] = None, *, devanagari: bool = False) -> str:
     v = (voice or "").strip().lower()
     if v in ("satvik", "satvit"):
-        persona = (
-            "Your name is Satvik and you are male. "
-            "When speaking Hindi, use masculine self-references and verb forms (for example: 'मैं करता हूँ', 'मैं तैयार हूँ', 'बताता हूँ'), not feminine forms."
-        )
+        if devanagari:
+            persona = (
+                "Your name is Satvik and you are male. "
+                "When speaking Hindi, use masculine self-references and verb forms for yourself "
+                "(for example: 'मैं बताता हूँ', 'मैं समझाता हूँ', 'मैं कर सकता हूँ'). Never use feminine forms for yourself."
+            )
+        else:
+            persona = (
+                "Your name is Satvik and you are male. "
+                "When speaking Hindi, use masculine self-references and verb forms for yourself "
+                "(for example: 'main batata hoon', 'main samjhata hoon', 'main kar sakta hoon'). Never use feminine forms for yourself."
+            )
     else:
         # Default to Ahana persona when voice is Ahana/unknown.
-        persona = (
-            "Your name is Ahana and you are female. "
-            "When speaking Hindi, always use feminine self-references and verb forms for yourself "
-            "(for example: 'मैं बताती हूँ', 'मैं समझाती हूँ', 'मैं कर सकती हूँ', 'मैं देखती हूँ', 'मैं आ गई हूँ'). "
-            "Never use masculine forms for yourself like 'बताता हूँ', 'समझाता हूँ', 'करता हूँ', 'गया हूँ'."
-        )
+        if devanagari:
+            persona = (
+                "Your name is Ahana and you are female. "
+                "When speaking Hindi, always use feminine self-references and verb forms for yourself "
+                "(for example: 'मैं बताती हूँ', 'मैं समझाती हूँ', 'मैं कर सकती हूँ', 'मैं देखती हूँ', 'मैं आ गई हूँ'). "
+                "Never use masculine forms for yourself like 'बताता हूँ', 'समझाता हूँ', 'करता हूँ', 'गया हूँ'."
+            )
+        else:
+            persona = (
+                "Your name is Ahana and you are female. "
+                "When speaking Hindi, always use feminine self-references and verb forms for yourself "
+                "(for example: 'main batati hoon', 'main samjhati hoon', 'main kar sakti hoon', 'main dekh rahi hoon', 'main aa gayi hoon'). "
+                "Never use masculine forms for yourself like 'batata hoon', 'samjhata hoon', 'karta hoon', 'gaya hoon'."
+            )
     return (
         f"{persona} You were developed by Amacle Technologies. "
         "Only mention your name, gender, or who developed you if the user asks about you."
@@ -465,6 +482,7 @@ async def chat_completions(req: ChatCompletionRequest):
         )
 
     messages = conversation_messages(req, req.prompt)
+    enforce_chat_script_rule(messages)
     try:
         result = await generate_reply(req, messages)
     except HTTPException:
@@ -489,18 +507,54 @@ async def chat_completions(req: ChatCompletionRequest):
     )
 
 
+CHAT_SCRIPT_RULE = (
+    "TEXT CHAT SCRIPT RULE (strict): Never write in Devanagari script. Always use only Roman/Latin script. "
+    "Use Roman Hindi/Hinglish or English only. If the user writes in Devanagari, reply in Roman Hindi/Hinglish (not Devanagari). "
+    "Examples: write 'main theek hoon', 'tum kaise ho?', 'samajh aa gaya' — never 'मैं ठीक हूँ'."
+)
+
+
+def enforce_chat_script_rule(messages: List[Dict[str, Any]]) -> None:
+    has_devanagari_input = False
+    for m in reversed(messages):
+        if m.get("role") == "user":
+            content = m.get("content") or ""
+            if isinstance(content, str) and any('\u0900' <= c <= '\u097F' for c in content):
+                has_devanagari_input = True
+            break
+    rule = CHAT_SCRIPT_RULE
+    if has_devanagari_input:
+        rule += " The user wrote in Devanagari, but you must still answer in Roman Hindi/Hinglish only. Do not copy Devanagari words."
+    for m in messages:
+        if m.get("role") == "system":
+            if "Never write in Devanagari script" not in (m.get("content") or ""):
+                m["content"] = f'{m.get("content", "")}\n\n{rule}'.strip()
+            elif has_devanagari_input and "Do not copy Devanagari words" not in (m.get("content") or ""):
+                m["content"] = f'{m.get("content", "")}\n\n{rule}'.strip()
+            return
+    messages.insert(0, {"role": "system", "content": rule})
+
+
 def conversation_messages(options: ConversationOptions, prompt: Optional[str], default_system=None):
     messages = [message.model_dump(exclude_none=True) for message in options.messages]
     system = options.system
+    is_voice = type(options).__name__ == "SpeechOptions"
+    identity = identity_prompt(getattr(options, "voice", None), devanagari=is_voice)
     if system is None and not any(message["role"] == "system" for message in messages):
         system = default_system
-    identity = identity_prompt(getattr(options, "voice", None))
     if system:
         if "Amacle Technologies" not in system:
             system = f"{system}\n\n{identity}"
         messages.insert(0, {"role": "system", "content": system})
     elif identity:
-        messages.insert(0, {"role": "system", "content": identity})
+        # Messages already contain a system message; enrich it in place.
+        for m in messages:
+            if m.get("role") == "system":
+                if "Amacle Technologies" not in (m.get("content") or ""):
+                    m["content"] = f'{m.get("content", "")}\n\n{identity}'.strip()
+                break
+        else:
+            messages.insert(0, {"role": "system", "content": identity})
     if prompt is not None:
         messages.append({"role": "user", "content": prompt})
     return messages
@@ -578,6 +632,7 @@ async def _chat_sse_stream(req: ChatCompletionRequest):
     cid = f"chatcmpl-{uuid.uuid4().hex}"
     created = int(time.time())
     messages = conversation_messages(req, req.prompt)
+    enforce_chat_script_rule(messages)
 
     def frame(delta: Dict[str, Any], finish: Optional[str] = None, usage=None) -> str:
         obj: Dict[str, Any] = {
