@@ -322,9 +322,10 @@ function replyLengthLevel() {
 function isBookQuestion(text) {
   const t = (text || '').toLowerCase().replace(/[!?.,।]+/g, ' ').replace(/\s+/g, ' ').trim();
   if (!t) return false;
-  if (/\b(tum|ap|you)\s+(kon|kaun|who)\s+ho\b|\bwho are you\b|\bapne baare\b|\bintroduce\b/.test(t)) return false;
-  if (/^(?:(?:hi|hey|hello|namaste|नमस्ते|हाय|हेलो|हैलो|haye|bai|bhai|भाई|so sorry|so sari|sorry|सॉरी|kaise ho|कैसे हो)(?: |$))+$/.test(t)) return false;
-  if (/^(thanks|thank you|shukriya|dhanyavaad|ok|okay|theek|good morning|good night)\b/.test(t)) return false;
+  if (/\b(tum|ap|aap|you)\s+(kon|kaun|who)\s+ho\b|\bwho are you\b|\bapne baare\b|\bintroduce\b|\bwhat('?s| is) your name\b/.test(t)) return false;
+  const smallTalk = /^(?:(?:hi|hii+|hey|hello|helo|namaste|namaskar|नमस्ते|नमस्कार|हाय|हेलो|हैलो|haye|bai|bhai|भाई|bro|dude|yaar|so|sorry|sari|सॉरी|thanks|thank|you|shukriya|dhanyavaad|ok|okay|theek|accha|acha|good|morning|night|evening|afternoon|please|pls|kaise|kese|kaisey|ho|hain|hai|how|are|r|u|doing|what's|whats|up|wassup|sup|sab|badhiya|badiya|mast|i|am|fine)(?:\s+|$))+$/;
+  if (smallTalk.test(t)) return false;
+  if (/^(what is|tell me) (your name|about yourself)\b/.test(t)) return false;
   return true;
 }
 
