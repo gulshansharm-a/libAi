@@ -2,45 +2,35 @@
 <html lang="en">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>libAi streaming demo</title>
+<title>libAi chat demo</title>
 <style>
   body { font: 1rem system-ui; max-width: 48rem; margin: 2rem auto; padding: 0 1rem; }
   label { display: block; margin: .7rem 0; }
   textarea { width: 100%; }
   pre { white-space: pre-wrap; }
 </style>
-<h1>libAi streaming demo</h1>
+<h1>libAi chat demo</h1>
 <label>Bearer token (optional if already signed in) <input id="token" type="password"></label>
 <label>Common request options (JSON)
-  <textarea id="options" rows="5">{"temperature": 0.4, "max_tokens": 96, "top_p": 0.9}</textarea>
+  <textarea id="options" rows="5">{"temperature": 0.4, "max_tokens": 256, "top_p": 0.9}</textarea>
 </label>
-<h2>Chat</h2>
-<label>Prompt <textarea id="prompt" rows="3">Explain how a rainbow forms.</textarea></label>
+<label>Prompt <textarea id="prompt" rows="4">Explain how a rainbow forms.</textarea></label>
 <button id="chat">Stream chat</button>
-<h2>Speech-to-speech</h2>
-<label>Complete recording <input id="audio" type="file" accept="audio/*"></label>
-<label>Language <input id="lang" value="hi"></label>
-<label>Voice <input id="voice" value="Ahana"></label>
-<button id="speech">Upload and play</button>
 <button id="stop">Stop</button>
 <pre id="output" aria-live="polite"></pre>
 <script type="module">
   const element = (id) => document.getElementById(id);
   const output = element("output");
   let controller;
-  let audioContext;
 
-  function stop() {
-    controller?.abort();
-    if (audioContext && audioContext.state !== "closed") void audioContext.close();
-  }
+  function stop() { controller?.abort(); }
 
   async function request(path, body, signal) {
     const headers = {};
     const token = element("token").value;
     if (token) headers.Authorization = `Bearer ${token}`;
     if (typeof body === "string") headers["Content-Type"] = "application/json";
-    const response = await fetch(path, {method: "POST", headers, body, signal});
+    const response = await fetch(path, { method: "POST", headers, body, signal });
     if (!response.ok) throw new Error(`${response.status}: ${await response.text()}`);
     return response;
   }
@@ -72,70 +62,16 @@
     throw new Error("Chat stream ended early.");
   }
 
-  async function streamVoice(options, signal) {
-    const file = element("audio").files[0];
-    if (!file) throw new Error("Select a complete audio clip.");
-    const context = new AudioContext();
-    audioContext = context;
-    await context.resume();
-    const body = new FormData();
-    body.set("audio", file);
-    body.set("llm_options", JSON.stringify({
-      ...options, lang: element("lang").value, voice: element("voice").value, response_format: "pcm16",
-    }));
-    const response = await request("/v1/speech-to-speech", body, signal);
-    const contentType = response.headers.get("Content-Type");
-    if (contentType?.startsWith("application/json")) {
-      output.textContent = JSON.stringify(await response.json(), null, 2);
-      return;
-    }
-    if (!contentType?.startsWith("audio/pcm")) throw new Error("Expected PCM16 audio.");
-    const spokenText = decodeURIComponent(response.headers.get("X-Assistant-Text") ?? "");
-    const isPartial = response.headers.get("X-Assistant-Text-Partial") === "true";
-    output.textContent = isPartial ? `First spoken segment: ${spokenText}` : spokenText;
-    const rate = Number(response.headers.get("X-Audio-Sample-Rate") ?? 24000);
-    let playAt = 0;
-    let pending = new Uint8Array();
-    function schedule(bytes) {
-      if (!bytes.length) return;
-      const buffer = context.createBuffer(1, bytes.length / 2, rate);
-      const samples = buffer.getChannelData(0);
-      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-      for (let i = 0; i < samples.length; i++) samples[i] = view.getInt16(i * 2, true) / 32768;
-      const source = context.createBufferSource();
-      source.buffer = buffer;
-      source.connect(context.destination);
-      if (playAt <= context.currentTime) playAt = context.currentTime + 0.2;
-      source.start(playAt);
-      playAt += buffer.duration;
-    }
-    for await (const chunk of response.body) {
-      const bytes = new Uint8Array(pending.length + chunk.length);
-      bytes.set(pending);
-      bytes.set(chunk, pending.length);
-      pending = bytes;
-      if (bytes.length >= rate * 2 * 0.08) {
-        const end = bytes.length - bytes.length % 2;
-        schedule(bytes.subarray(0, end));
-        pending = bytes.slice(end);
-      }
-    }
-    if (pending.length % 2) throw new Error("Incomplete PCM16 sample.");
-    schedule(pending);
-  }
-
-  function run(action) {
+  element("chat").onclick = async () => {
     stop();
     controller = new AbortController();
-    const signal = controller.signal;
     output.textContent = "";
-    Promise.resolve().then(() => action(JSON.parse(element("options").value), signal)).catch((error) => {
-      if (!signal.aborted) output.textContent += `\n${error.message}`;
-    });
-  }
-
-  element("chat").onclick = () => run(streamChat);
-  element("speech").onclick = () => run(streamVoice);
+    try {
+      const options = JSON.parse(element("options").value);
+      await streamChat(options, controller.signal);
+    } catch (error) {
+      if (error.name !== "AbortError") output.textContent = String(error);
+    }
+  };
   element("stop").onclick = stop;
 </script>
-</html>
