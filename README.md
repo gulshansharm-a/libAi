@@ -1,6 +1,6 @@
 # libAi — Qwen chat and Mithi speech-to-speech
 
-This deployment uses **Qwen3.5-9B Q4_K_M**, **AI4Bharat IndicConformer 600M**, and **Mithi v2 Flash**. Chat can stream text over SSE. Speech accepts a complete recording over HTTP or live audio chunks over a WebSocket, then streams the spoken reply sentence by sentence.
+This deployment uses **Qwen3.5-4B Q4_K_M**, **AI4Bharat IndicConformer 600M**, and **Mithi v2 Flash**. Chat can stream text over SSE. Speech accepts a complete recording over HTTP or live audio chunks over a WebSocket, then streams the spoken reply sentence by sentence.
 
 - **[IMPLEMENTATION.md](IMPLEMENTATION.md):** Request parameters, browser integration, and function/tool calls for both APIs.
 - **[DOCS.md](DOCS.md):** Deployment reference, service logs, and GPU benchmarks.
@@ -24,7 +24,7 @@ Request access to [AI4Bharat's gated IndicConformer repository](https://huggingf
 python download_model.py
 ```
 
-The script downloads the [Qwen GGUF](https://huggingface.co/unsloth/Qwen3.5-9B-GGUF), the pinned IndicConformer model and assets, and the pinned [Mithi v2 Flash weights and runner](https://huggingface.co/Oomni/mithi-v2-flash). The TTS service loads and warms Mithi at startup. Keep `.env` and model weights local.
+The script downloads the [Qwen GGUF](https://huggingface.co/unsloth/Qwen3.5-4B-GGUF), the pinned IndicConformer model and assets, and the pinned [Mithi v2 Flash weights and runner](https://huggingface.co/Oomni/mithi-v2-flash). The TTS service loads and warms Mithi at startup. Keep `.env` and model weights local.
 
 ## Start the servers
 
@@ -36,7 +36,7 @@ Install the appropriate NVIDIA CUDA build of [`llama.cpp` b13432](https://github
 
 ```bash
 /path/to/llama.cpp/llama-server \
-  -m models/Qwen3.5-9B-Q4_K_M.gguf \
+  -m models/Qwen3.5-4B-Q4_K_M.gguf --alias Qwen3.5-4B-Q4_K_M \
   --host 127.0.0.1 --port 18001 --parallel 10 -c 30720 -ngl 99 --no-webui \
   --flash-attn on --cache-type-k q8_0 --cache-type-v q8_0 -b 512 -ub 256 \
   --chat-template-kwargs '{"enable_thinking":false}'

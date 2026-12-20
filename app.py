@@ -35,8 +35,8 @@ GREETING = re.compile(
 )
 
 app = FastAPI(
-    title="Qwen3.5-9B Inference API",
-    description="Multi-user text and speech API for Qwen3.5-9B (Q4_K_M GGUF via llama.cpp).",
+    title=f"{MODEL_ID} Inference API",
+    description=f"Multi-user text and speech API for {MODEL_ID} (GGUF via llama.cpp).",
     version="1.0.0",
 )
 
@@ -889,7 +889,11 @@ async def speech_to_speech_live(socket: WebSocket):
                 if context.search_with_tools:
                     choice = options.tool_choice if options.selected_tools() else "auto"
                     search_messages = [
-                        {"role": "system", "content": "Call the search tool once with two to four topic keywords. Translate the search query into the language specified by the tool, even if the question uses another language. Do not answer until the tool returns."},
+                        {"role": "system", "content": (
+                            "Call the search tool once. Use two to four keywords in the language required by the tool description. "
+                            "For an English search tool always translate the topic into English using only English words, "
+                            "even if the user speaks Hindi. Do not answer the question."
+                        )},
                         {"role": "user", "content": transcript},
                     ]
                 else:

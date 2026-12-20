@@ -10,7 +10,7 @@ from typing import Any, AsyncIterator, Dict, List, Optional
 # -----------------------
 # Config
 # -----------------------
-MODEL_ID = os.getenv("MODEL_ID", "Qwen3.5-9B-Q4_K_M")
+MODEL_ID = os.getenv("MODEL_ID", "Qwen3.5-4B-Q4_K_M")
 QUANT_MODE = os.getenv("QUANT_MODE", "Q4_K_M")
 LLAMA_SERVER_URL = os.getenv("LLAMA_SERVER_URL", "http://127.0.0.1:18001")
 

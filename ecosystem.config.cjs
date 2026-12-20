@@ -4,7 +4,7 @@ module.exports = {
       name: "libai-llama",
       cwd: "/workspace/libAi",
       script: "/opt/llama-cpp/llama-server",
-      args: "-m /workspace/libAi/models/Qwen3.5-9B-Q4_K_M.gguf --alias Qwen3.5-9B-Q4_K_M --host 127.0.0.1 --port 18001 --parallel 10 -c 30720 -ngl 99 --no-webui --flash-attn on --cache-type-k q8_0 --cache-type-v q8_0 -b 512 -ub 256 --chat-template-kwargs '{\"enable_thinking\":false}' --no-cache-prompt --no-cache-idle-slots",
+      args: "-m /workspace/libAi/models/Qwen3.5-4B-Q4_K_M.gguf --alias Qwen3.5-4B-Q4_K_M --host 127.0.0.1 --port 18001 --parallel 10 -c 30720 -ngl 99 --no-webui --flash-attn on --cache-type-k q8_0 --cache-type-v q8_0 -b 512 -ub 256 --chat-template-kwargs '{\"enable_thinking\":false}' --no-cache-prompt --no-cache-idle-slots",
       interpreter: "none",
       autorestart: true,
       max_restarts: 1000,
