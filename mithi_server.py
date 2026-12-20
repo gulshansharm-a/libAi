@@ -34,6 +34,11 @@ def load_model():
     return model, module.SR
 
 
+@torch.inference_mode()
+def render(model, piece, lang, voice, seed):
+    return model.synth_sentence(piece, lang, voice, seed)
+
+
 def smooth_silence(audio: np.ndarray, rate: int) -> np.ndarray:
     """Trim quiet edges and shorten long internal pauses without cutting speech."""
     frame_size = rate // 100
@@ -109,7 +114,7 @@ async def speech(req: TTSRequest, request: Request):
         ]
         remaining = req.n_predict * rate * 80 // 1000
         for index, piece in enumerate(pieces):
-            data = await loop.run_in_executor(executor, model.synth_sentence, piece, lang, voice, seed)
+            data = await loop.run_in_executor(executor, render, model, piece, lang, voice, seed)
             data = smooth_silence(data, rate)
             if index:
                 data = np.concatenate((np.zeros(int(rate * 0.15), dtype=np.float32), data))

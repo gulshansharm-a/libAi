@@ -54,13 +54,15 @@ A browser can read `response.body`, preserve partial samples between reads, and 
 
 ## Live audio input over WebSocket
 
+See [Live voice integration: Ahana](VOICE_IMPLEMENTATION.md) for the relay flow, browser playback example and latency checks.
+
 Connect to `ws://127.0.0.1:18000/v1/speech-to-speech/live`. For the external portal, use the public app host with `ws://` or `wss://` matching the portal scheme. Browser WebSockets can authenticate with the Vast portal's existing session cookie; clients such as Python can send the bearer header during the upgrade.
 
 1. Send `{"type":"start","options":{"lang":"hi","voice":"Ahana","temperature":0.4,"max_tokens":96}}`. `options` uses the same fields as the voice JSON API, excluding `audio_b64`. Wait for `ready`.
 2. Send **raw signed 16-bit little-endian PCM, 16 kHz mono**, as binary messages. Strip any WAV headers and resample first if needed. Use 20–100 ms of audio per message (640–3,200 bytes). The server accepts up to 30 seconds per connection.
 3. Read `partial_transcript` text events while sending. IndicConformer re-decodes the accumulated audio as new audio arrives, approximately once per additional second of audio when the previous pass has finished. Each partial replaces the previous partial.
-4. Send `{"type":"stop"}` when recording ends for the fastest response. If no chunks arrive for 1.5 s after audio begins, the server also ends the turn. Set `idle_timeout_ms` in the `start` message to override that limit (300–5000 ms). Silent chunks still count as input; this is transport inactivity, not voice activity detection.
-5. Read `final_transcript`, then `audio_start` (output format, sample rate, first spoken segment and timing), then binary audio and `done`. Silence or an empty recording produces `no_speech` and `done` with `reason: "no_speech"`; open a new turn when the user tries again. For PCM output, each binary message is one complete synthesized speech segment. If Qwen requests a function, the server sends `tool_calls` and waits for results on **the same socket** before continuing. On failure the server sends `error`. One connection handles one recording and its tool-call rounds.
+4. Flush the final microphone packet and immediately send `{"type":"stop"}`. Keep the connection open for the response. If input packets stop arriving, the server ends the turn after `idle_timeout_ms` (300–5000, default 800). Silent PCM counts as input; JSON `ping` messages do not extend the deadline.
+5. Read `final_transcript`, then `audio_start` (output format, sample rate, first spoken segment and timing), then binary audio and `done`. Silence or an empty recording produces `no_speech` and `done` with `reason: "no_speech"`; open a new turn when the user tries again. PCM messages can contain partial speech segments. If Qwen requests a function, the server sends `tool_calls` and waits for results on **the same socket** before continuing. On failure the server sends `error`. One connection handles one recording and its tool-call rounds.
 
 ### Browser UI integration
 
@@ -115,9 +117,25 @@ function openLiveSpeech({ onEvent, onAudio, options = {} }) {
 
 Start forwarding worklet batches on `ready`; flush the last batch before calling `stop()`. Replace the on-screen text for each `partial_transcript` and commit the text on `final_transcript`. Open or resume an `AudioContext` from a user gesture. On `audio_start`, use the event's output `sample_rate` (usually 24 kHz); decode little-endian PCM16, preserve any leftover byte between frames, and queue buffers in order. The [demo's HTTP PCM player](web/index.html) shows the same buffer-scheduling logic. `stop()` ends input only; keep the socket open until the streamed reply reaches `done`.
 
-`audio_start` is metadata. Play the first binary message as soon as it arrives, using one playback timeline for the rest. Do not wait for `done` or a fixed-length batch, and do not pass raw PCM to `decodeAudioData()`. Set `audio_frame_bytes` in `start` to split each synthesized segment into smaller binary messages (4,096–65,536 bytes, aligned to samples); omit it to receive whole segments. `done.assistant_text` contains the full synthesized reply. `done` also includes `turn_id`, `first_audio_ms` (from end of input), `last_input_to_audio_ms` (including any idle wait), `final_stt_ms`, `llm_ms`, `first_tts_ms`, `tool_wait_ms`, `context_wait_ms`, `audio_frames`, and `max_audio_gap_ms`. These are server-side timings; if the UI pauses, compare them with binary-message arrival and playback times in the browser.
+`audio_start` is metadata. Play binary messages on a continuous playback timeline. Do not wait for `done` or pass raw PCM to `decodeAudioData()`. PCM chunks can vary in size. `audio_frame_bytes` in `start` caps binary messages (320–65,536 bytes, rounded down to a multiple of four); 960 bytes carries up to 20 ms at 24 kHz mono PCM16. Mithi renders a phrase at a time, so frames can arrive in bursts.
 
-A relay that retrieves book excerpts after recognition can set `context_from_client: true` in `start` and reply to a nonempty `final_transcript` with `{"type":"context","content":"..."}` (up to 4,400 characters). The server waits up to four seconds. An empty `content` completes the exchange without excerpts. For turns with tools registered in `start`, `search_with_tools: true` enables their configured tool choice (`none` becomes `auto`); otherwise tools remain disabled. For upload-only recognition, `POST /v1/audio/transcriptions` takes multipart `file` and `language` fields and returns `text` and `stt_ms`.
+For compressed WebSocket output, install `libopus.so.0` on the server and use:
+
+```json
+{"type":"start","voice":"Ahana","output_codec":"opus","delivery_ack":true}
+```
+
+Input remains mono PCM16 at 16 kHz. Keep `options.response_format` at its default `pcm16`. When `audio_start.format` is `opus`, each binary message contains **one raw Opus packet**, 20 ms mono, target 32 kbps. `audio_frame_bytes` is ignored. Use a persistent decoder per turn at `audio_start.sample_rate` (24 kHz here, 480 samples per packet). Preserve message boundaries through relays. This is not Ogg or WebM. If the receiver cannot decode Opus, omit `output_codec`.
+
+If `delivery_ack` is true, immediately send `{"type":"audio_ack"}` on receipt of the first binary audio frame (skip WAV header). `done.audio_ack_ms` measures the round trip from first send attempt to receipt of this acknowledgement. Missing acknowledgements produce `null` and can delay `done` by up to 500 ms. `first_audio_ms` is measured from end of input to first send attempt; `first_send_ms` ends when the local WebSocket send returns. `max_send_ms` measures the slowest local send, `audio_bytes` excludes the WAV header, and `max_audio_gap_ms` is between send attempts. Match `turn_id` with client receive and playback measurements. `done` also contains `assistant_text`, `last_input_to_audio_ms`, `final_stt_ms`, `llm_ms`, `first_tts_ms`, `tool_wait_ms`, `context_wait_ms`, and `audio_frames`.
+
+A relay that retrieves book excerpts can set `context_from_client: true` in `start`. For ordinary conversation leave it false. For book turns:
+
+- Start retrieval on `partial_transcript` if possible. Only use results that still match the question. If ready, include the excerpt with the stop command: `{"type":"stop","context":{"type":"context","content":"..."}}`. A standalone `context` before `stop` also works; the last one wins.
+- Otherwise send `stop` immediately. When `final_transcript.context_requested` is true, send `{"type":"context","content":"..."}` (up to 4,400 characters) or empty `content` if no excerpt applies. Keep reading messages while retrieving. Set `context_timeout_ms` in `start` (100–4000, default 1500). On timeout the turn continues without excerpts; set a longer timeout if needed. Track `done.context_timed_out`, `stop_reason`, `input_wait_ms` and `context_wait_ms` by `turn_id`.
+- With registered tools, `search_with_tools: true` requests one keyword lookup (96-token budget, no retry); a failed lookup falls back to answering without excerpts. Send `tool_choice: "none"` in the last tool result to stream speech directly. For upload-only recognition, `POST /v1/audio/transcriptions` takes multipart `file` and `language` fields and returns `text` and `stt_ms`.
+
+Check `final_transcript.context_requested` before retrieving excerpts. Simple standalone Hindi and English greetings skip optional context and search; explicit required or named tools keep their normal behavior.
 
 For an HTTP fallback, `/v1/speech-to-speech` accepts `stream_events=true` as a multipart field. The response is newline-delimited JSON with `audio_start`, `audio` (base64 audio in `data`), and `done` (full `assistant_text`). In this mode, a relay that has already called `/v1/audio/transcriptions` can pass `recognized_text` in place of the audio upload. The default HTTP response remains streamed audio with metadata headers.
 

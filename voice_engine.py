@@ -35,7 +35,7 @@ SPEECH_TEXT_LIMIT = 500
 SENTENCE_END = re.compile(r"""(?:[।॥!?！？。]+|\.{2,}|[.](?=\s|["'”’»)\]]+\s))["'”’»)\]]*""")
 CLAUSE_END = re.compile(r"[,;:，、](?=\s)")
 SPEECH_PIECE_CHARS = 60
-FIRST_SPEECH_PIECE_CHARS = 42
+FIRST_SPEECH_PIECE_CHARS = 32
 MIN_SPEECH_PIECE_CHARS = 16
 
 DEFAULT_SYSTEM = (
@@ -221,20 +221,6 @@ async def speech_sentences(chunks) -> AsyncIterator[tuple[str, float]]:
 # -----------------------
 # TTS streaming
 # -----------------------
-async def _pcm_to_pcm16(chunks: AsyncIterator[bytes]) -> AsyncIterator[bytes]:
-    """Convert streamed float32 LE samples into signed 16-bit LE samples."""
-    carry = b""
-    async for chunk in chunks:
-        buf = carry + chunk
-        n = (len(buf) // 4) * 4
-        carry = buf[n:]
-        if n:
-            samples = np.frombuffer(buf[:n], dtype="<f4")
-            pcm16 = np.clip(samples, -1.0, 1.0)
-            pcm16 = (pcm16 * 32767.0).astype("<i2")
-            yield pcm16.tobytes()
-
-
 async def tts_stream(
     text: str,
     lang: str = DEFAULT_LANG,
@@ -248,31 +234,35 @@ async def tts_stream(
     if voice and not text.lstrip().startswith("{"):
         text = f"{{{voice}}}: {text}"
 
-    # The backend emits float32 PCM ("pcm"); convert to pcm16 if asked.
-    server_format = "pcm" if response_format in ("pcm", "pcm16") else response_format
     payload = {
         "input": text,
         "lang": lang,
         "stream": True,
-        "response_format": server_format,
+        "response_format": response_format,
         "n_predict": max_frames,
     }
     timeout = aiohttp.ClientTimeout(total=300, sock_connect=10)
 
-    async def _raw():
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.post(TTS_SERVER_URL + "/tts", json=payload) as resp:
-                if resp.status != 200:
-                    body = await resp.text()
-                    raise RuntimeError(f"TTS server error {resp.status}: {body[:500]}")
-                async for chunk in resp.content.iter_chunked(4096):
-                    if chunk:
-                        yield chunk
+    alignment = {"pcm": 4, "pcm16": 2}.get(response_format, 1)
+    carry = b""
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with session.post(TTS_SERVER_URL + "/tts", json=payload) as resp:
+            if resp.status != 200:
+                body = await resp.text()
+                raise RuntimeError(f"TTS server error {resp.status}: {body[:500]}")
+            async for chunk in resp.content.iter_chunked(8192):
+                data = carry + chunk
+                end = len(data) - len(data) % alignment
+                carry = data[end:]
+                if end:
+                    yield data[:end]
+            if carry:
+                raise RuntimeError("Incomplete TTS sample")
 
-    async with aclosing(_raw()) as raw:
-        chunks = _pcm_to_pcm16(raw) if response_format == "pcm16" else raw
-        async for chunk in chunks:
-            yield chunk
+
+# Give each of the four Mithi workers a chance to start a turn's second
+# phrase before a burst of new turns can fill the entire synthesis queue.
+_tts_starts = asyncio.Semaphore(int(os.getenv("TTS_START_CONCURRENCY", "4")))
 
 
 async def stream_sentence_audio(first, sentences, lang, voice, response_format, spoken_parts=None):
@@ -283,9 +273,15 @@ async def stream_sentence_audio(first, sentences, lang, voice, response_format, 
     pending = asyncio.Queue()
     active = set()
 
-    async def synthesize(text):
-        async with aclosing(tts_stream(text, lang, voice, pcm_format)) as audio:
-            return b"".join([chunk async for chunk in audio])
+    async def synthesize(text, queue):
+        try:
+            async with aclosing(tts_stream(text, lang, voice, pcm_format)) as audio:
+                async for chunk in audio:
+                    await queue.put(chunk)
+        except Exception as exc:
+            await queue.put(exc)
+        else:
+            await queue.put(None)
 
     async def prepare():
         try:
@@ -294,29 +290,41 @@ async def stream_sentence_audio(first, sentences, lang, voice, response_format, 
                 while sentence is not None:
                     await slots.acquire()
                     text = sentence[0]
-                    task = asyncio.create_task(synthesize(text))
+                    queue = asyncio.Queue(maxsize=8)
+                    task = asyncio.create_task(synthesize(text, queue))
                     active.add(task)
-                    pending.put_nowait((text, task))
+                    pending.put_nowait((text, task, queue))
                     sentence = await anext(sentences, None)
         finally:
             pending.put_nowait(None)
 
+    await _tts_starts.acquire()
+    starting = True
     producer = asyncio.create_task(prepare())
     try:
         while (item := await pending.get()) is not None:
-            text, task = item
-            audio = await task
-            if wav_header_pending and audio:
-                yield streaming_wav_header(TTS_SR)
-                wav_header_pending = False
-            if audio:
-                if spoken_parts is not None:
+            text, task, queue = item
+            started = False
+            while (audio := await queue.get()) is not None:
+                if isinstance(audio, Exception):
+                    raise audio
+                if starting:
+                    starting = False
+                    _tts_starts.release()
+                if wav_header_pending:
+                    yield streaming_wav_header(TTS_SR)
+                    wav_header_pending = False
+                if not started and spoken_parts is not None:
                     spoken_parts.append(text)
+                started = True
                 yield audio
+            await task
             active.remove(task)
             slots.release()
         await producer
     finally:
+        if starting:
+            _tts_starts.release()
         with anyio.CancelScope(shield=True):
             producer.cancel()
             for task in active:
