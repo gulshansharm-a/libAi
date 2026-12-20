@@ -17,9 +17,16 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, JsonValue, ValidationError, model_validator
 from dotenv import load_dotenv
 from starlette.background import BackgroundTask
+import aiohttp
 from live_audio import opus_packets, receive_ack
 
 load_dotenv(os.path.join(os.path.dirname(__file__), ".env"))
+
+# AI registry used by /api/ai/settings and /api/ai/search.
+# Set AI_API_UPSTREAM (for example https://api.example.com) to proxy these two
+# endpoints to an existing service instead of using the local JSON files.
+AI_API_UPSTREAM = os.getenv("AI_API_UPSTREAM", "").strip().rstrip("/")
+AI_DATA_DIR = Path(__file__).parent / "data"
 
 from model_engine import generate, generate_stream, load_model, ModelContextError, MODEL_ID, QUANT_MODE, MAX_CONCURRENCY
 
@@ -293,6 +300,102 @@ async def health():
         "max_concurrency": MAX_CONCURRENCY,
         "gpu_available": gpu,
         "gpu_name": gpu_name,
+    }
+
+
+# -----------------------
+# AI book settings / PDF search
+# -----------------------
+
+def _load_ai_json(name: str, default):
+    path = AI_DATA_DIR / name
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return default
+
+
+async def _proxy_ai_endpoint(path: str, params: Dict[str, str]) -> Optional[Dict[str, Any]]:
+    if not AI_API_UPSTREAM:
+        return None
+    try:
+        timeout = aiohttp.ClientTimeout(total=10)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.get(f"{AI_API_UPSTREAM}{path}", params=params) as response:
+                data = await response.json(content_type=None)
+        return data if isinstance(data, dict) else None
+    except Exception as exc:
+        logger.warning("AI upstream %s failed: %s", path, exc)
+        return None
+
+
+@app.get("/api/ai/settings")
+async def ai_settings(ai_id: str = ""):
+    if not ai_id.strip():
+        raise HTTPException(400, "Missing ai_id")
+    ai_id = ai_id.strip()
+    upstream = await _proxy_ai_endpoint("/api/ai/settings", {"ai_id": ai_id})
+    if upstream is not None:
+        return upstream
+    registry = _load_ai_json("ai_settings.json", {})
+    entry = registry.get(ai_id)
+    if not isinstance(entry, dict):
+        raise HTTPException(404, "Unknown ai_id")
+    settings = entry.get("settings") if isinstance(entry.get("settings"), dict) else {}
+    return {
+        "ok": True,
+        "ai_id": ai_id,
+        "title": entry.get("title", ai_id),
+        "status": entry.get("status", "ready"),
+        "files": entry.get("files", []),
+        "settings": settings,
+        "systemPrompt": entry.get("systemPrompt", ""),
+    }
+
+
+@app.get("/api/ai/search")
+async def ai_search(ai_id: str = "", q: str = "", topK: int = 4):
+    if not ai_id.strip() or not q.strip():
+        raise HTTPException(400, "ai_id and q are required")
+    ai_id = ai_id.strip()
+    q = q.strip()
+    topK = max(1, min(8, topK))
+    upstream = await _proxy_ai_endpoint(
+        "/api/ai/search", {"ai_id": ai_id, "q": q, "topK": str(topK)}
+    )
+    if upstream is not None:
+        return upstream
+    registry = _load_ai_json("ai_settings.json", {})
+    if ai_id not in registry:
+        raise HTTPException(404, "Unknown ai_id")
+    default_top_k = (registry[ai_id].get("settings") or {}).get("topK", topK)
+    topK = max(1, min(8, int(default_top_k or topK)))
+    terms = [t for t in re.findall(r"[\w]+", q.lower()) if len(t) > 1]
+    scored = []
+    for doc in _load_ai_json("ai_index.json", []):
+        if not isinstance(doc, dict) or doc.get("ai_id") != ai_id:
+            continue
+        text = str(doc.get("text", ""))
+        haystack = text.lower()
+        score = sum(1 for term in terms if term in haystack)
+        if score:
+            scored.append((score, doc))
+    scored.sort(key=lambda item: -item[0])
+    results = [
+        {
+            "rank": rank,
+            "file": doc.get("file", ""),
+            "page": doc.get("page", 0),
+            "text": doc.get("text", ""),
+        }
+        for rank, (_, doc) in enumerate(scored[:topK], start=1)
+    ]
+    return {
+        "ok": True,
+        "ai_id": ai_id,
+        "query": q,
+        "count": len(results),
+        "results": results,
     }
 
 
