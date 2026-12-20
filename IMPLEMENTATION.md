@@ -8,7 +8,7 @@ Chat accepts `messages`, a `prompt`, or both. `prompt` adds a user turn after th
 
 | Fields | Use |
 |---|---|
-| `max_tokens` | Output token cap: 1–4096 (default 512) |
+| `max_tokens` | Optional output token cap. Omit it to let the prompt/model decide the length. |
 | `temperature`, `top_p`, `top_k`, `min_p`, `typical_p` | Sampling controls; temperature and top-p default to 0.7 and 0.9; temperature 0 selects greedy generation |
 | `seed`, `stop`, `logit_bias` | Seed (`-1` for random), stop string/list, token ID → logit adjustment |
 | `repeat_penalty`, `repeat_last_n`, `presence_penalty`, `frequency_penalty` | Repetition and frequency controls |

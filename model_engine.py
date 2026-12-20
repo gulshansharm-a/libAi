@@ -18,7 +18,8 @@ LLAMA_SERVER_URL = os.getenv("LLAMA_SERVER_URL", "http://127.0.0.1:18001")
 class ModelContextError(RuntimeError):
     """The prompt did not fit a llama-server slot."""
 
-MAX_NEW_TOKENS = int(os.getenv("MAX_NEW_TOKENS", "512"))
+# 0/empty means no fixed cap: the model stops on its own (prompt decides length).
+MAX_NEW_TOKENS = int(os.getenv("MAX_NEW_TOKENS", "0") or 0) or None
 MAX_CONCURRENCY = int(os.getenv("MAX_CONCURRENCY", "10"))  # reported to /health
 
 _model_ready = False
@@ -200,7 +201,7 @@ async def generate(
 
 async def generate_stream(
     messages: List[Dict[str, Any]],
-    max_new_tokens: int = MAX_NEW_TOKENS,
+    max_new_tokens: Optional[int] = MAX_NEW_TOKENS,
     temperature: float = 0.7,
     top_p: float = 0.9,
     extra_params: Optional[Dict[str, Any]] = None,
@@ -218,11 +219,12 @@ async def generate_stream(
     payload: Dict[str, Any] = {
         **(extra_params or {}),
         "messages": _build_messages(messages),
-        "max_tokens": int(max_new_tokens),
         "temperature": temperature if do_sample else 0.0,
         "top_p": top_p if do_sample else 1.0,
         "stream": True,
     }
+    if max_new_tokens is not None:
+        payload["max_tokens"] = int(max_new_tokens)
     started = time.perf_counter()
     first_ms: Optional[float] = None
     timeout = aiohttp.ClientTimeout(total=600, sock_connect=10)

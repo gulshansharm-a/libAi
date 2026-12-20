@@ -52,6 +52,8 @@ Returns:
 - `replyLength` controls answer size: `short` (1-2 sentences), `medium` (one paragraph),
   `long` (detailed steps). Numeric values are also accepted.
 - The demo appends all of these as explicit rules to the system prompt.
+- No fixed `max_tokens` cap is sent; the prompt decides when to stop. If a caller
+  explicitly sends `max_tokens`, that value is respected.
 
 ### `GET /api/ai/search?ai_id=<ai_id>&q=<query>&topK=<1-8>`
 Returns:

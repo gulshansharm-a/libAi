@@ -220,11 +220,6 @@ function replyLengthLevel() {
   return 'medium';
 }
 
-function replyMaxTokens() {
-  const level = replyLengthLevel();
-  return level === 'short' ? 160 : level === 'long' ? 640 : 320;
-}
-
 function isBookQuestion(text) {
   const t = (text || '').toLowerCase().trim();
   if (!t) return false;
@@ -310,7 +305,6 @@ async function sendChat() {
     const body = {
       messages: history,
       system: systemPromptForAnswer(),
-      max_tokens: replyMaxTokens(),
       temperature: 0.4,
       stream: true,
     };
@@ -542,7 +536,6 @@ async function startVoice() {
       type: 'start',
       lang: el('lang').value || 'hi',
       voice: el('voice').value || 'Ahana',
-      max_tokens: Math.min(replyMaxTokens(), 384),
       temperature: 0.4,
       response_format: 'pcm16',
       output_codec: null,

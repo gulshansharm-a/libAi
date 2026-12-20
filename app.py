@@ -161,7 +161,7 @@ class ConversationOptions(SamplingOptions):
 
 class ChatCompletionRequest(ConversationOptions):
     model: Optional[str] = None
-    max_tokens: Optional[int] = Field(default=512, ge=1, le=4096)
+    max_tokens: Optional[int] = Field(default=None, ge=1)  # None = prompt/model decides
     stream: Optional[bool] = False
     user: Optional[str] = None  # for tracking multi-user callers
 
@@ -197,7 +197,7 @@ class ChatCompletionResponse(BaseModel):
 # Simple prompt endpoint
 class GenerateRequest(BaseModel):
     prompt: str
-    max_tokens: Optional[int] = Field(default=512, ge=1, le=4096)
+    max_tokens: Optional[int] = Field(default=None, ge=1)
     temperature: Optional[float] = Field(default=0.7, ge=0.0, le=2.0)
     top_p: Optional[float] = Field(default=0.9, ge=0.0, le=1.0)
 
@@ -206,7 +206,7 @@ class SpeechOptions(ConversationOptions):
     """Base64-encoded audio in, streamed audio out."""
     lang: str = "hi"
     voice: str = "Ahana"
-    max_tokens: int = Field(default=96, ge=1, le=512)
+    max_tokens: Optional[int] = Field(default=None, ge=1)  # prompt decides reply length
     response_format: Literal["pcm16", "pcm", "wav"] = "pcm16"
 
 
@@ -490,7 +490,7 @@ async def generate_reply(options, messages, *, search_only=False):
     tools = options.selected_tools()
     required = options.tool_choice == "required" or isinstance(options.tool_choice, ToolSelection)
     voice_tools = bool(tools) and isinstance(options, SpeechOptions)
-    max_tokens = VOICE_TOOL_BUDGET if voice_tools else options.max_tokens or 512
+    max_tokens = VOICE_TOOL_BUDGET if voice_tools else options.max_tokens
     choice = options.tool_choice or "auto"
     if isinstance(choice, ToolSelection):
         choice = {"type": "function", "function": {"name": choice.function.name}}
@@ -573,7 +573,7 @@ async def _chat_sse_stream(req: ChatCompletionRequest):
         else:
             async for chunk in generate_stream(
                 messages=messages,
-                max_new_tokens=req.max_tokens or 512,
+                max_new_tokens=req.max_tokens,
                 **req.generation_options(),
             ):
                 if chunk.get("done"):
@@ -593,7 +593,7 @@ async def completions(req: GenerateRequest):
         result = await generate(
             messages=messages,
             tools=None,
-            max_new_tokens=req.max_tokens or 512,
+            max_new_tokens=req.max_tokens,
             temperature=req.temperature if req.temperature is not None else 0.7,
             top_p=req.top_p if req.top_p is not None else 0.9,
         )
@@ -751,7 +751,7 @@ async def speech_to_speech(
     audio: Optional[UploadFile] = File(None, description="Complete audio clip (wav/mp3/flac/ogg)"),
     lang: str = Form("hi"),
     voice: str = Form("Ahana"),
-    max_tokens: int = Form(96, ge=1, le=512),
+    max_tokens: Optional[int] = Form(None, ge=1),
     system: Optional[str] = Form(None),
     response_format: Literal["pcm16", "pcm", "wav"] = Form("pcm16"),
     llm_options: Optional[str] = Form(None, description="JSON object with SpeechOptions fields"),
