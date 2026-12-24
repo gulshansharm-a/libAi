@@ -627,6 +627,61 @@ async def generate_reply(options, messages, *, search_only=False):
         raise HTTPException(502, "Qwen did not finish the tool call. Try a shorter or more specific request.")
 
 
+def raw_conversation_messages(options: ConversationOptions, prompt: Optional[str]):
+    """Build messages exactly as provided. No identity/default prompt injection."""
+    messages = [message.model_dump(exclude_none=True) for message in options.messages]
+    if options.system:
+        messages.insert(0, {"role": "system", "content": options.system})
+    if prompt is not None:
+        messages.append({"role": "user", "content": prompt})
+    return messages
+
+
+async def _raw_chat_sse_stream(req: ChatCompletionRequest):
+    """OpenAI-style SSE generator for raw LLM requests (no default prompt/rules)."""
+    cid = f"chatcmpl-{uuid.uuid4().hex}"
+    created = int(time.time())
+    messages = raw_conversation_messages(req, req.prompt)
+
+    def frame(delta: Dict[str, Any], finish: Optional[str] = None, usage=None) -> str:
+        obj: Dict[str, Any] = {
+            "id": cid,
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": MODEL_ID,
+            "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+        }
+        if usage is not None:
+            obj["usage"] = usage
+        return "data: " + json.dumps(obj, ensure_ascii=False) + "\n\n"
+
+    try:
+        yield frame({"role": "assistant", "content": ""})
+        if req.selected_tools():
+            result = await generate_reply(req, messages)
+            if result["tool_calls"]:
+                calls = [{"index": i, **call} for i, call in enumerate(result["tool_calls"])]
+                yield frame({"tool_calls": calls})
+                yield frame({}, "tool_calls", result["usage"])
+            else:
+                yield frame({"content": result["text"]})
+                yield frame({}, "stop", result["usage"])
+        else:
+            async for chunk in generate_stream(
+                messages=messages,
+                max_new_tokens=req.max_tokens,
+                **req.generation_options(),
+            ):
+                if chunk.get("done"):
+                    yield frame({}, chunk["finish_reason"], {"first_token_ms": chunk["first_token_ms"]})
+                else:
+                    yield frame({"content": chunk["content"]})
+    except Exception as exc:
+        message = exc.detail if isinstance(exc, HTTPException) else "Chat generation failed"
+        yield "data: " + json.dumps({"error": {"message": message}}) + "\n\n"
+    yield "data: [DONE]\n\n"
+
+
 async def _chat_sse_stream(req: ChatCompletionRequest):
     """OpenAI-style SSE generator for `stream=true` chat requests."""
     cid = f"chatcmpl-{uuid.uuid4().hex}"
@@ -672,6 +727,111 @@ async def _chat_sse_stream(req: ChatCompletionRequest):
         message = exc.detail if isinstance(exc, HTTPException) else "Chat generation failed"
         yield "data: " + json.dumps({"error": {"message": message}}) + "\n\n"
     yield "data: [DONE]\n\n"
+
+
+@app.get("/v1/llm")
+async def llm_info():
+    """Raw LLM endpoint info. No default prompt/persona is injected on this API."""
+    return {
+        "ok": True,
+        "model": MODEL_ID,
+        "endpoint": "/v1/llm/chat/completions",
+        "method": "POST",
+        "streaming": True,
+        "stream_format": "SSE (text/event-stream), OpenAI-style chat.completion.chunk, ends with [DONE]",
+        "notes": [
+            "No default system prompt, no identity injection, no script/language enforcement.",
+            "Pass your own system prompt via 'system' or as a messages item with role=system.",
+            "Set stream=true for live token streaming.",
+        ],
+        "fields": {
+            "messages": "Array of {role, content, name?, tool_calls?, tool_call_id?}. Roles: system/user/assistant/tool.",
+            "system": "Optional system prompt string (inserted before messages).",
+            "prompt": "Optional user prompt string (appended as last user message).",
+            "stream": "boolean (default false). true = SSE live stream.",
+            "max_tokens": "integer|null. null = model decides.",
+            "temperature": "number 0..2 (default 0.7).",
+            "top_p": "number 0..1 (default 0.9).",
+            "top_k": "integer >=0|null.",
+            "min_p": "number 0..1|null.",
+            "typical_p": "number 0..1|null.",
+            "seed": "integer|null.",
+            "stop": "string or string[]|null.",
+            "repeat_penalty": "number >0|null.",
+            "repeat_last_n": "integer >= -1|null.",
+            "presence_penalty": "number -2..2|null.",
+            "frequency_penalty": "number -2..2|null.",
+            "dynatemp_range": "number >=0|null.",
+            "dynatemp_exponent": "number >0|null.",
+            "xtc_probability": "number 0..1|null.",
+            "xtc_threshold": "number 0..1|null.",
+            "dry_multiplier": "number >=0|null.",
+            "dry_base": "number >=1|null.",
+            "dry_allowed_length": "integer >=0|null.",
+            "dry_penalty_last_n": "integer >= -1|null.",
+            "dry_sequence_breakers": "string[]|null.",
+            "mirostat": "0|1|2|null.",
+            "mirostat_tau": "number >0|null.",
+            "mirostat_eta": "number >0|null.",
+            "samplers": "string[]|null.",
+            "logit_bias": "object map token->bias|null.",
+            "tools": "OpenAI-style tool definitions [{type:'function', function:{name,description,parameters}}].",
+            "tool_choice": "'auto'|'none'|'required' or {type:'function',function:{name}}.",
+            "model": "optional string (ignored; local model is used).",
+            "user": "optional caller id string.",
+        },
+        "example_stream": {
+            "method": "POST",
+            "url": "/v1/llm/chat/completions",
+            "headers": {"Content-Type": "application/json"},
+            "body": {
+                "system": "You are a helpful assistant.",
+                "messages": [{"role": "user", "content": "Hello!"}],
+                "stream": True,
+                "temperature": 0.7,
+                "top_p": 0.9,
+                "max_tokens": 512
+            }
+        }
+    }
+
+
+@app.post("/v1/llm/chat/completions")
+async def llm_chat_completions(req: ChatCompletionRequest):
+    """Raw LLM chat completions. No default prompt/identity/script rules. Supports streaming."""
+    if req.stream:
+        return StreamingResponse(
+            _raw_chat_sse_stream(req),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    messages = raw_conversation_messages(req, req.prompt)
+    try:
+        result = await generate_reply(req, messages)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Generation failed: {e}")
+
+    tool_calls = result.get("tool_calls")
+    if tool_calls:
+        message = {"role": "assistant", "content": None, "tool_calls": tool_calls}
+        finish_reason = "tool_calls"
+    else:
+        message = {"role": "assistant", "content": result["text"]}
+        finish_reason = "stop"
+
+    return ChatCompletionResponse(
+        id=f"chatcmpl-{uuid.uuid4().hex}",
+        created=int(time.time()),
+        model=MODEL_ID,
+        choices=[ChatCompletionChoice(index=0, message=message, finish_reason=finish_reason)],
+        usage=Usage(**result["usage"]),
+    )
 
 
 @app.post("/v1/completions")
